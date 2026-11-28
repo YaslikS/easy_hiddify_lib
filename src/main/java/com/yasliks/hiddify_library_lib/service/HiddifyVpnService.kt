@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.VpnService
+import android.os.Binder
+import android.os.IBinder
 import android.os.Process
 import androidx.core.content.ContextCompat
 import com.hiddify.core.libbox.CommandClient
@@ -19,6 +21,8 @@ import com.yasliks.hiddify_library_lib.core.HiddifyClientHandler
 import com.yasliks.hiddify_library_lib.core.HiddifyCommandHandler
 import com.yasliks.hiddify_library_lib.core.HiddifyPlatform
 import com.yasliks.hiddify_library_lib.model.VpnConnectionState
+import com.yasliks.hiddify_library_lib.model.PreparedVpnRequest
+import com.yasliks.hiddify_library_lib.model.VpnStartRequest
 import com.yasliks.hiddify_library_lib.prefs.HiddifyPrefs
 import com.yasliks.hiddify_library_lib.utils.VpnRequestFiles
 import kotlinx.coroutines.CoroutineScope
@@ -30,6 +34,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import androidx.core.content.edit
 
 @SuppressLint("VpnServicePolicy")
@@ -40,6 +45,8 @@ class HiddifyVpnService : VpnService() {
     private var commandClient: CommandClient? = null
     private var platform: HiddifyPlatform? = null
     private val coreLock = Mutex()
+    private val monitorBinder = Binder()
+    private var activeRequest: PreparedVpnRequest? = null
 
     private var connectionState = VpnConnectionState.DISCONNECTED
     private var isServiceRunning = false
@@ -67,6 +74,9 @@ class HiddifyVpnService : VpnService() {
         )
     }
 
+    override fun onBind(intent: Intent?): IBinder? =
+        if (intent?.action == HiddifyPrefs.ACTION_MONITOR_VPN) monitorBinder else super.onBind(intent)
+
     override fun onStartCommand(
         intent: Intent?,
         flags: Int,
@@ -88,31 +98,28 @@ class HiddifyVpnService : VpnService() {
                 }
                 connectionState = VpnConnectionState.CONNECTING
                 notifyStateChange()
+                val previous = activeRequest
+                var replacementStarted = false
                 try {
-                    val request = withContext(context = Dispatchers.IO) {
+                    val prepared = withContext(context = Dispatchers.IO) {
                         val token = requireNotNull(intent.getStringExtra(HiddifyPrefs.EXTRA_REQUEST_TOKEN))
                         val request = VpnRequestFiles(context = this@HiddifyVpnService).take(token = token)
-                        if (request.callerPid != Process.myPid()) {
-                            sdk.settings.applySnapshot(snapshot = request.settings)
+                        applySettings(preparedRequest = request)
+                        val config = sdk.generator.generateConfig(configStr = request.config)
+                        val inbounds = JSONObject(config).optJSONArray("inbounds")
+                        check(inbounds != null && (0 until inbounds.length()).any { index ->
+                            inbounds.optJSONObject(index)?.optString("type") == "tun"
+                        }) {
+                            "The configuration has no TUN inbound."
                         }
-                        val hiddifyConfig = sdk.generator.generateConfig(configStr = request.config)
-                        val core = commandServer ?: createCommandServer()
-                        checkNotNull(platform).updateApps(
-                            isEnabled = request.isSplitTunnelingEnabled,
-                            apps = request.apps,
+                        PreparedVpnRequest(
+                            request = request,
+                            coreConfig = config,
                         )
-                        core.startOrReloadService(
-                            hiddifyConfig,
-                            OverrideOptions(),
-                        )
-                        if (commandClient == null) setupCommandClient()
-                        saveVpnState(
-                            isRunning = true,
-                            serverId = request.serverId,
-                            serverName = request.serverName,
-                        )
-                        request
                     }
+                    replacementStarted = true
+                    withContext(context = Dispatchers.IO) { startTunnel(prepared = prepared) }
+                    val request = prepared.request
                     currentServerId = request.serverId
                     currentServerName = request.serverName
                     isServiceRunning = true
@@ -125,6 +132,11 @@ class HiddifyVpnService : VpnService() {
                             disconnectText = request.disconnectText,
                         ),
                     )
+                    activeRequest = prepared
+                    withContext(context = Dispatchers.IO) {
+                        runCatching { sdk.state.recordSuccessfulServer(serverId = request.serverId) }
+                            .onFailure { sdk.logger.append(3, "[SERVICE] Failed to save VPN connection history.") }
+                    }
                     notifyStateChange()
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -133,14 +145,70 @@ class HiddifyVpnService : VpnService() {
                         level = 4,
                         message = "[SERVICE ERROR] Failed to load VPN config: ${error.message}",
                     )
-                    stopVpnInternal(
-                        startId = startId,
-                        terminalState = VpnConnectionState.FAILED,
-                    )
+                    if (previous != null && restoreTunnel(
+                            previous = previous,
+                            reload = replacementStarted,
+                        )
+                    ) {
+                        activeRequest = previous
+                        currentServerId = previous.request.serverId
+                        currentServerName = previous.request.serverName
+                        isServiceRunning = true
+                        connectionState = VpnConnectionState.FAILED
+                        notifyStateChange()
+                    } else {
+                        stopVpnInternal(
+                            startId = startId,
+                            terminalState = VpnConnectionState.FAILED,
+                        )
+                    }
                 }
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun applySettings(preparedRequest: VpnStartRequest) {
+        if (preparedRequest.callerPid != Process.myPid()) {
+            sdk.settings.applySnapshot(snapshot = preparedRequest.settings)
+        }
+    }
+
+    private fun startTunnel(prepared: PreparedVpnRequest) {
+        val request = prepared.request
+        val core = commandServer ?: createCommandServer()
+        val vpnPlatform = checkNotNull(platform)
+        val previousGeneration = vpnPlatform.tunnelGeneration
+        vpnPlatform.updateApps(
+            isEnabled = request.isSplitTunnelingEnabled,
+            apps = request.apps,
+        )
+        core.startOrReloadService(prepared.coreConfig, OverrideOptions())
+        check(vpnPlatform.tunnelGeneration > previousGeneration) {
+            "The core did not establish a TUN interface."
+        }
+        if (commandClient == null) setupCommandClient()
+        saveVpnState(
+            isRunning = true,
+            serverId = request.serverId,
+            serverName = request.serverName,
+        )
+    }
+
+    private suspend fun restoreTunnel(
+        previous: PreparedVpnRequest,
+        reload: Boolean,
+    ): Boolean = withContext(context = Dispatchers.IO) {
+        try {
+            applySettings(preparedRequest = previous.request)
+            if (reload) startTunnel(prepared = previous)
+            true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            sdk.logger.append(4, "[SERVICE] Failed to restore the previous VPN tunnel.")
+            false
+        }
     }
 
     private fun createCommandServer(): CommandServer {
@@ -216,6 +284,7 @@ class HiddifyVpnService : VpnService() {
         notifyStateChange()
         withContext(context = Dispatchers.IO) { closeCore() }
         isServiceRunning = false
+        activeRequest = null
         currentServerId = 0
         currentServerName = ""
         connectionState = terminalState

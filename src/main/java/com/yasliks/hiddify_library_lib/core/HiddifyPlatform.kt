@@ -16,6 +16,7 @@ import com.hiddify.core.libbox.*
 import com.yasliks.easy_hiddify_lib.R
 import com.yasliks.hiddify_library_lib.EasyHiddify
 import com.yasliks.hiddify_library_lib.prefs.HiddifyPrefs
+import com.yasliks.hiddify_library_lib.utils.DnsServerAddress
 import java.net.InetAddress
 import java.net.InetSocketAddress
 
@@ -39,6 +40,9 @@ class HiddifyPlatform internal constructor(
 
     private val sdk get() = EasyHiddify.instance
     private var tunnel: ParcelFileDescriptor? = null
+    @Volatile
+    internal var tunnelGeneration = 0L
+        private set
     @Volatile
     private var appSelection = AppSelection(
         isEnabled = isEnabledApps,
@@ -111,25 +115,17 @@ class HiddifyPlatform internal constructor(
         }
 
         // DNS Configuration
-        val userDns = sdk.settings.dnsServer.value
-        val defaultDns = if (userDns.isNotEmpty()) userDns else HiddifyPrefs.BASE_DNS_SERVER
-
         val rawDns = try {
             val dnsIter = options.dnsServerAddress
             if (dnsIter != null && dnsIter.hasNext()) dnsIter.next() else null
         } catch (_: Exception) { null }
 
-        val parsedDnsAddress = rawDns
-            ?.replace("tcp://", "")
-            ?.replace("udp://", "")
-            ?.replace("https://", "")
-            ?.replace("http://", "")
-            ?.substringBefore("/")
-            ?.substringBefore(":")
-            ?.takeIf { it.matches(Regex("""^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$""")) }
-            ?: defaultDns
-
-        builder.addDnsServer(parsedDnsAddress)
+        val dnsAddress = sequenceOf(
+            rawDns?.let { DnsServerAddress.fromEndpoint(endpoint = it) },
+            sdk.settings.dnsServer.value,
+            HiddifyPrefs.BASE_DNS_SERVER,
+        ).filterNotNull().first { isIpv6Enabled || ':' !in it }
+        builder.addDnsServer(dnsAddress)
 
         if (options.autoRoute) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -173,6 +169,7 @@ class HiddifyPlatform internal constructor(
 
         closeTunnel()
         tunnel = pfd
+        tunnelGeneration++
         sdk.logger.append(2, "[PLATFORM] VPN Tunnel established successfully.")
         return pfd.fd
     }

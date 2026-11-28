@@ -1,0 +1,6 @@
+package com.yasliks.hiddify_library_lib.model
+
+internal data class PreparedVpnRequest(
+    val request: VpnStartRequest,
+    val coreConfig: String,
+)

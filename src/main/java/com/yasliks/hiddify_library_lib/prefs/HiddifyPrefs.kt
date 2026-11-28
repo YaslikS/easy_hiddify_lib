@@ -46,8 +46,10 @@ object HiddifyPrefs {
 
     /** Intent actions for VPN state control. */
     const val ACTION_STOP_VPN = "STOP_VPN_ACTION"
+    const val EXTRA_OPENED_FROM_VPN_NOTIFICATION = "com.yasliks.hiddify.OPENED_FROM_VPN_NOTIFICATION"
     internal const val ACTION_START_VPN = "START_VPN_ACTION"
     internal const val EXTRA_REQUEST_TOKEN = "vpn_request_token"
+    internal const val ACTION_MONITOR_VPN = "MONITOR_VPN_ACTION"
     const val ACTION_VPN_STATE = "VPN_STATE_UPDATE"
 
     /** Intent actions and extras for logging. */

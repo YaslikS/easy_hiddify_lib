@@ -2,11 +2,17 @@ package com.yasliks.hiddify_library_lib.utils
 
 import android.Manifest
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.ServiceConnection
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.util.AtomicFile
 import androidx.annotation.RequiresPermission
 import androidx.core.content.ContextCompat
 import com.hiddify.core.libbox.Notification
@@ -15,8 +21,14 @@ import com.hiddify.core.libbox.StatusMessage
 import com.yasliks.hiddify_library_lib.model.TrafficStats
 import com.yasliks.hiddify_library_lib.model.VpnConnectionState
 import com.yasliks.hiddify_library_lib.prefs.HiddifyPrefs
+import com.yasliks.hiddify_library_lib.service.HiddifyVpnService
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.IOException
 
 class HiddifyStateUtils(private val context: Context) {
 
@@ -46,6 +58,50 @@ class HiddifyStateUtils(private val context: Context) {
     private val _groups = MutableStateFlow<List<OutboundGroup>>(emptyList())
     val groups = _groups.asStateFlow()
 
+    private val history = AtomicFile(File(context.noBackupFilesDir, "hiddify-last-successful-server"))
+    private val handler = Handler(Looper.getMainLooper())
+    @Volatile
+    private var timedOutTransition: VpnConnectionState? = null
+    private var serviceBound = false
+    private var monitorRegistered = false
+    private val initialStateDeadline = Runnable {
+        if (!serviceBound && _connectionState.value == VpnConnectionState.CONNECTED) {
+            resetLocal()
+            setPhase(value = VpnConnectionState.DISCONNECTED)
+        }
+    }
+    private val transitionDeadline = Runnable {
+        val phase = _connectionState.value
+        if (phase.isTransitioning) {
+            timedOutTransition = phase
+            setPhase(value = VpnConnectionState.FAILED)
+            checkVpnState()
+        }
+    }
+    private val serviceMonitor = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+            serviceBound = true
+            checkVpnState()
+        }
+
+        override fun onServiceDisconnected(name: ComponentName) {
+            serviceBound = false
+            handler.postDelayed({
+                if (!serviceBound && (_connected.value || _connectionState.value.isTransitioning)) {
+                    resetLocal()
+                    setPhase(value = VpnConnectionState.FAILED)
+                }
+            }, 500L)
+        }
+
+        override fun onBindingDied(name: ComponentName) {
+            onServiceDisconnected(name)
+            context.unbindService(this)
+            monitorRegistered = false
+            monitorService()
+        }
+    }
+
     init {
         val filter = IntentFilter().apply {
             addAction(HiddifyPrefs.ACTION_VPN_STATE)
@@ -56,6 +112,7 @@ class HiddifyStateUtils(private val context: Context) {
             override fun onReceive(p0: Context?, intent: Intent?) {
                 when (intent?.action) {
                     HiddifyPrefs.ACTION_VPN_STATE -> {
+                        handler.removeCallbacks(initialStateDeadline)
                         val isConnected = intent.getBooleanExtra(
                             /* name = */ HiddifyPrefs.EXTRA_IS_CONNECTED,
                             /* defaultValue = */ false,
@@ -63,8 +120,12 @@ class HiddifyStateUtils(private val context: Context) {
                         val serverId = intent.getIntExtra(HiddifyPrefs.EXTRA_SERVER_ID, 0)
                         val serverName = intent.getStringExtra(HiddifyPrefs.EXTRA_SERVER_NAME) ?: ""
 
-                        val phase = VpnConnectionState.entries.firstOrNull {
-                            it.name == intent.getStringExtra(HiddifyPrefs.EXTRA_CONNECTION_STATE)
+                        val reportedPhase = intent.getStringExtra(HiddifyPrefs.EXTRA_CONNECTION_STATE)
+                        val phase = VpnConnectionState.entries.firstOrNull { it.name == reportedPhase }
+                            ?: if (isConnected) VpnConnectionState.CONNECTED else VpnConnectionState.DISCONNECTED
+                        if (phase == timedOutTransition) return
+                        if (!phase.isTransitioning) {
+                            timedOutTransition = null
                         }
                         _connected.value = isConnected
                         if (isConnected) {
@@ -73,11 +134,7 @@ class HiddifyStateUtils(private val context: Context) {
                         } else {
                             resetLocal()
                         }
-                        _connectionState.value = phase ?: if (isConnected) {
-                            VpnConnectionState.CONNECTED
-                        } else {
-                            VpnConnectionState.DISCONNECTED
-                        }
+                        setPhase(value = phase)
                     }
                     HiddifyPrefs.ACTION_VPN_TRAFFIC -> {
                         if (!_connected.value) return
@@ -104,16 +161,46 @@ class HiddifyStateUtils(private val context: Context) {
             /* flags = */ ContextCompat.RECEIVER_NOT_EXPORTED,
         )
 
+        if (_connected.value) handler.postDelayed(initialStateDeadline, 2_000L)
         checkVpnState()
     }
 
     fun checkVpnState() {
+        handler.post { monitorService() }
         try {
             val intent = Intent(HiddifyPrefs.ACTION_REQUEST_VPN_STATE).apply {
                 setPackage(context.packageName)
             }
             context.sendBroadcast(intent)
         } catch (_: Exception) {}
+    }
+
+    private fun monitorService() {
+        if (monitorRegistered) return
+        val intent = Intent(context, HiddifyVpnService::class.java).apply {
+            action = HiddifyPrefs.ACTION_MONITOR_VPN
+        }
+        monitorRegistered = runCatching { context.bindService(intent, serviceMonitor, 0) }.getOrDefault(false)
+    }
+
+    suspend fun getLastSuccessfulServerId(): Int? = withContext(context = Dispatchers.IO) {
+        try {
+            history.baseFile.readText().toIntOrNull()?.takeIf { it > 0 }
+        } catch (_: IOException) {
+            null
+        }
+    }
+
+    internal fun recordSuccessfulServer(serverId: Int) {
+        if (serverId <= 0) return
+        val output = history.startWrite()
+        try {
+            output.write(serverId.toString().encodeToByteArray())
+            history.finishWrite(output)
+        } catch (error: Throwable) {
+            history.failWrite(output)
+            throw error
+        }
     }
 
     @RequiresPermission(Manifest.permission.ACCESS_NETWORK_STATE)
@@ -151,7 +238,18 @@ class HiddifyStateUtils(private val context: Context) {
     }
 
     internal fun updateConnectionState(value: VpnConnectionState) {
-        _connectionState.value = value
+        timedOutTransition = null
+        setPhase(value = value)
+        if (value.isTransitioning) handler.post { monitorService() }
+    }
+
+    private fun setPhase(value: VpnConnectionState) {
+        if (_connectionState.getAndUpdate { value } == value) return
+        handler.post {
+            if (_connectionState.value != value) return@post
+            handler.removeCallbacks(transitionDeadline)
+            if (value.isTransitioning) handler.postDelayed(transitionDeadline, 30_000L)
+        }
     }
 
     internal fun updateStatus(message: StatusMessage?) {

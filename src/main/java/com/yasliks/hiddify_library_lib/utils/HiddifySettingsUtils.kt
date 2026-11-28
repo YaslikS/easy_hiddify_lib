@@ -38,7 +38,8 @@ class HiddifySettingsUtils(private val context: Context) {
     }
 
     internal fun applySnapshot(snapshot: JSONObject) {
-        _dnsServer.value = snapshot.getString(HiddifyPrefs.KEY_DNS_SERVER)
+        _dnsServer.value = DnsServerAddress.normalize(input = snapshot.getString(HiddifyPrefs.KEY_DNS_SERVER))
+            ?: HiddifyPrefs.DEFAULT_DNS
         _mtu.value = snapshot.getInt(HiddifyPrefs.KEY_MTU)
         _enableIPv6.value = snapshot.getBoolean(HiddifyPrefs.KEY_ENABLE_IPV6)
         _bypassLan.value = snapshot.getBoolean(HiddifyPrefs.KEY_BYPASS_LAN)
@@ -95,13 +96,16 @@ class HiddifySettingsUtils(private val context: Context) {
      * Overrides the default DNS used by the core (e.g., 8.8.8.8, 1.1.1.1).
      */
     private val _dnsServer = MutableStateFlow(
-        prefs.getString(HiddifyPrefs.KEY_DNS_SERVER, HiddifyPrefs.DEFAULT_DNS) ?: HiddifyPrefs.DEFAULT_DNS
+        prefs.getString(HiddifyPrefs.KEY_DNS_SERVER, null)
+            ?.let { DnsServerAddress.normalize(input = it) }
+            ?: HiddifyPrefs.DEFAULT_DNS,
     )
     val dnsServer = _dnsServer.asStateFlow()
 
     fun setDnsServer(dns: String) {
-        prefs.edit { putString(HiddifyPrefs.KEY_DNS_SERVER, dns) }
-        _dnsServer.value = dns
+        val address = DnsServerAddress.normalize(input = dns) ?: return
+        prefs.edit { putString(HiddifyPrefs.KEY_DNS_SERVER, address) }
+        _dnsServer.value = address
     }
 
     /**
