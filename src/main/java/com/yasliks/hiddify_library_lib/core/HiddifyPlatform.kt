@@ -38,6 +38,7 @@ class HiddifyPlatform internal constructor(
     )
 
     private val sdk get() = EasyHiddify.instance
+    private var tunnel: ParcelFileDescriptor? = null
     @Volatile
     private var appSelection = AppSelection(
         isEnabled = isEnabledApps,
@@ -66,6 +67,7 @@ class HiddifyPlatform internal constructor(
         override fun next(): String = items[index++]
     }
 
+    @Synchronized
     override fun openTun(options: TunOptions): Int {
         val service = checkNotNull(service) { "TUN is unavailable for URL tests" }
         val (isEnabledApps, appsList) = appSelection
@@ -75,7 +77,7 @@ class HiddifyPlatform internal constructor(
         sdk.logger.append(2, "[PLATFORM] openTun called from core. MTU: $mtu, AutoRoute: ${options.autoRoute}")
 
         val builder = service.Builder()
-        if (!isEnabledApps || appsList.isEmpty()) {
+        if (!isEnabledApps) {
             try {
                 // Exclude the application itself (and all its processes, including :vpn) from the tunnel
                 builder.addDisallowedApplication(service.packageName)
@@ -85,6 +87,7 @@ class HiddifyPlatform internal constructor(
                 sdk.logger.append(3, "[PLATFORM WARNING] $err")
             }
         }
+        check(!isEnabledApps || options.autoRoute) { "App-based split tunneling requires automatic TUN routing." }
 
         builder.setSession(HiddifyPrefs.HIDDIFY_SMALL)
         builder.setMtu(mtu)
@@ -155,8 +158,7 @@ class HiddifyPlatform internal constructor(
                 if (isIpv6Enabled) builder.addRoute(HiddifyPrefs.ZERO_ROUTE, 0)
             }
 
-            sdk.logger.append(2, "[PLATFORM] isEnabledApps = $isEnabledApps, appsList == $appsList")
-            builder.enabledApps(isEnabledApps = isEnabledApps, listApps = appsList)
+            if (isEnabledApps) builder.addSelectedApps(listApps = appsList)
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -169,26 +171,23 @@ class HiddifyPlatform internal constructor(
             error(err)
         }
 
-        sdk.logger.append(2, "[PLATFORM] VPN Tunnel established successfully. FD: ${pfd.fd}")
+        closeTunnel()
+        tunnel = pfd
+        sdk.logger.append(2, "[PLATFORM] VPN Tunnel established successfully.")
         return pfd.fd
     }
 
-    /**
-     * Extends VPN operation to a list of tunneling applications
-     *
-     * @param listApps list of tunneling applications
-     * @param isEnabledApps enable the list of tunneling applications
-     */
-    private fun VpnService.Builder.enabledApps(
-        isEnabledApps: Boolean = true,
-        listApps: List<String>,
-    ): VpnService.Builder {
-        if (!isEnabledApps || listApps.isEmpty()) {
-            sdk.logger.append(2, "[PLATFORM] Split tunneling disabled or empty app list")
-            return this
+    @Synchronized
+    internal fun closeTunnel() {
+        tunnel?.let { descriptor ->
+            tunnel = null
+            runCatching { descriptor.close() }.onFailure {
+                sdk.logger.append(3, "[PLATFORM] Failed to close the TUN descriptor.")
+            }
         }
-        sdk.logger.append(2, "[PLATFORM] Configuring split tunneling for ${listApps.size} apps...")
+    }
 
+    private fun VpnService.Builder.addSelectedApps(listApps: List<String>) {
         val addedApps = HashSet<String>()
         for (app in listApps) {
             if (app.isBlank() || app in addedApps || app == context.packageName) continue
@@ -202,7 +201,7 @@ class HiddifyPlatform internal constructor(
                 }
             }
         }
-        return this
+        check(addedApps.isNotEmpty()) { "No selected applications could be added to the VPN." }
     }
 
     /**

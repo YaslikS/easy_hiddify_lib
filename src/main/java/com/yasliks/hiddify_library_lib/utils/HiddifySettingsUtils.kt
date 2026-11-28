@@ -1,17 +1,89 @@
 package com.yasliks.hiddify_library_lib.utils
 
 import android.content.Context
+import android.util.AtomicFile
 import androidx.core.content.edit
+import com.yasliks.hiddify_library_lib.model.LanProxyCredentials
 import com.yasliks.hiddify_library_lib.prefs.HiddifyPrefs
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileNotFoundException
+import java.io.RandomAccessFile
+import java.security.SecureRandom
+import java.util.Base64
+import org.json.JSONObject
 
 /**
  * Utility class to manage and observe VPN user settings.
  * Saves preferences locally via SharedPreferences and exposes them as [StateFlow]
  * for reactive UI updates in Jetpack Compose or ViewModels.
  */
-class HiddifySettingsUtils(context: Context) {
+class HiddifySettingsUtils(private val context: Context) {
+
+    internal fun snapshot(): JSONObject = JSONObject().apply {
+        put(HiddifyPrefs.KEY_DNS_SERVER, dnsServer.value)
+        put(HiddifyPrefs.KEY_MTU, mtu.value)
+        put(HiddifyPrefs.KEY_ENABLE_IPV6, enableIPv6.value)
+        put(HiddifyPrefs.KEY_BYPASS_LAN, bypassLan.value)
+        put(HiddifyPrefs.KEY_LOG_LEVEL, logLevel.value)
+        put(HiddifyPrefs.KEY_STRICT_ROUTE, strictRoute.value)
+        put(HiddifyPrefs.KEY_ENABLE_MUX, enableMux.value)
+        put(HiddifyPrefs.KEY_ENABLE_LOCAL_PROXY, enableLocalProxy.value)
+        put(HiddifyPrefs.KEY_ENABLE_ADBLOCK, enableAdBlock.value)
+        put(HiddifyPrefs.KEY_CUSTOM_DIRECT_DOMAINS, customDirectDomains.value)
+        put(HiddifyPrefs.KEY_ENABLE_FAKE_IP, enableFakeIp.value)
+    }
+
+    internal fun applySnapshot(snapshot: JSONObject) {
+        _dnsServer.value = snapshot.getString(HiddifyPrefs.KEY_DNS_SERVER)
+        _mtu.value = snapshot.getInt(HiddifyPrefs.KEY_MTU)
+        _enableIPv6.value = snapshot.getBoolean(HiddifyPrefs.KEY_ENABLE_IPV6)
+        _bypassLan.value = snapshot.getBoolean(HiddifyPrefs.KEY_BYPASS_LAN)
+        _logLevel.value = snapshot.getString(HiddifyPrefs.KEY_LOG_LEVEL)
+        _strictRoute.value = snapshot.getBoolean(HiddifyPrefs.KEY_STRICT_ROUTE)
+        _enableMux.value = snapshot.getBoolean(HiddifyPrefs.KEY_ENABLE_MUX)
+        _enableLocalProxy.value = snapshot.getBoolean(HiddifyPrefs.KEY_ENABLE_LOCAL_PROXY)
+        _enableAdBlock.value = snapshot.getBoolean(HiddifyPrefs.KEY_ENABLE_ADBLOCK)
+        _customDirectDomains.value = snapshot.getString(HiddifyPrefs.KEY_CUSTOM_DIRECT_DOMAINS)
+        _enableFakeIp.value = snapshot.getBoolean(HiddifyPrefs.KEY_ENABLE_FAKE_IP)
+    }
+
+    suspend fun getLanProxyCredentials(): LanProxyCredentials = withContext(context = Dispatchers.IO) {
+        readOrCreateLanProxyCredentials()
+    }
+
+    @Synchronized
+    internal fun readOrCreateLanProxyCredentials(): LanProxyCredentials {
+        val directory = context.noBackupFilesDir
+        val credentials = AtomicFile(File(directory, "hiddify-lan-proxy-password"))
+        // The UI and the VPN service can read these credentials from different processes.
+        return RandomAccessFile(File(directory, "hiddify-lan-proxy.lock"), "rw").use { lockFile ->
+            lockFile.channel.lock().use {
+                val password = try {
+                    credentials.readFully().decodeToString().also { check(it.isNotBlank()) }
+                } catch (_: FileNotFoundException) {
+                    val bytes = ByteArray(size = 24).also { SecureRandom().nextBytes(it) }
+                    val generated = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+                    val output = credentials.startWrite()
+                    try {
+                        output.write(generated.encodeToByteArray())
+                        credentials.finishWrite(output)
+                    } catch (error: Throwable) {
+                        credentials.failWrite(output)
+                        throw error
+                    }
+                    generated
+                }
+                LanProxyCredentials(
+                    username = "hiddify",
+                    password = password,
+                )
+            }
+        }
+    }
 
     private val prefs = context.getSharedPreferences(
         HiddifyPrefs.SETTINGS_PREFS_NAME,

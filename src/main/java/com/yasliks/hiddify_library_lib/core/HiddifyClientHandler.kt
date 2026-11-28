@@ -15,12 +15,10 @@ class HiddifyClientHandler(
 
     override fun connected() {
         sdk.logger.append(2, "[CORE CLIENT] Core connected successfully")
-        sdk.state.updateConnected(true)
     }
 
     override fun disconnected(message: String?) {
         sdk.logger.append(3, "[CORE CLIENT] Core disconnected: ${message ?: "No reason provided"}")
-        sdk.state.updateConnected(false)
     }
 
     override fun writeLogs(messageList: LogIterator) {

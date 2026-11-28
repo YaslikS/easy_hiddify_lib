@@ -2,10 +2,13 @@ package com.yasliks.hiddify_library_lib
 
 import android.content.Context
 import android.content.Intent
+import android.os.Process
 import androidx.annotation.DrawableRes
 import androidx.core.content.ContextCompat
 import com.hiddify.core.libbox.Libbox
 import com.yasliks.easy_hiddify_lib.R
+import com.yasliks.hiddify_library_lib.model.VpnConnectionState
+import com.yasliks.hiddify_library_lib.model.VpnStartRequest
 import com.yasliks.hiddify_library_lib.prefs.HiddifyPrefs
 import com.yasliks.hiddify_library_lib.service.HiddifyVpnService
 import com.yasliks.hiddify_library_lib.utils.HiddifyConfigUtils
@@ -15,7 +18,9 @@ import com.yasliks.hiddify_library_lib.utils.HiddifyStateUtils
 import com.yasliks.hiddify_library_lib.utils.HiddifyCoreUtils
 import com.yasliks.hiddify_library_lib.utils.HiddifySettingsUtils
 import com.yasliks.hiddify_library_lib.utils.HiddifyLatencyTest
+import com.yasliks.hiddify_library_lib.utils.VpnRequestFiles
 import go.Seq
+import java.io.IOException
 
 class EasyHiddify private constructor(context: Context) {
 
@@ -66,7 +71,8 @@ class EasyHiddify private constructor(context: Context) {
     }
 
     /**
-     * Launching a VPN via Intent
+     * Requests a VPN start. Call from an I/O dispatcher: the request is staged
+     * in private storage before the foreground service is launched.
      *
      * @param configStr connection configuration string
      * @param serverName the name of the notification server
@@ -85,19 +91,35 @@ class EasyHiddify private constructor(context: Context) {
     ) {
         logger.append(2, "[SDK] Requesting VPN start. Apps count: ${appsList.size}, split tunneling enabled: $isEnabledApps")
 
-        val intent = Intent(
-            /* packageContext = */ appContext,
-            /* cls = */ HiddifyVpnService::class.java,
-        ).apply {
-            putExtra(HiddifyPrefs.CONFIG_CONTENT, configStr)
-            putExtra(HiddifyPrefs.NAME_SERVER, serverName)
-            putExtra(HiddifyPrefs.ICON_PUSH, icon)
-            putExtra(HiddifyPrefs.EXTRA_SERVER_ID, serverId)
-            putExtra(HiddifyPrefs.APPS_LIST, appsList.toTypedArray())
-            putExtra(HiddifyPrefs.IS_ENABLED_APPS, isEnabledApps)
-            putExtra(HiddifyPrefs.DISCONNECT_TEXT, disconnectText)
+        state.updateConnectionState(value = VpnConnectionState.CONNECTING)
+        val files = VpnRequestFiles(context = appContext)
+        var token: String? = null
+        try {
+            require(configStr.isNotBlank()) { "Missing VPN configuration." }
+            require(!isEnabledApps || appsList.isNotEmpty()) { "No applications selected for VPN." }
+            token = files.write(request = VpnStartRequest(
+                config = configStr,
+                serverName = serverName,
+                icon = icon,
+                serverId = serverId,
+                apps = appsList,
+                isSplitTunnelingEnabled = isEnabledApps,
+                disconnectText = disconnectText,
+                settings = settings.snapshot(),
+                callerPid = Process.myPid(),
+            ))
+            val intent = Intent(appContext, HiddifyVpnService::class.java).apply {
+                action = HiddifyPrefs.ACTION_START_VPN
+                putExtra(HiddifyPrefs.EXTRA_REQUEST_TOKEN, token)
+            }
+            ContextCompat.startForegroundService(appContext, intent)
+        } catch (error: Exception) {
+            token?.let { files.discard(token = it) }
+            state.updateConnectionState(value = VpnConnectionState.FAILED)
+            logger.append(4, "[SDK] VPN start request failed: ${error.javaClass.simpleName}")
+            if (error is IOException) throw IllegalStateException("Could not prepare the VPN start request.", error)
+            throw error
         }
-        ContextCompat.startForegroundService(appContext, intent)
     }
 
     /**
@@ -111,6 +133,23 @@ class EasyHiddify private constructor(context: Context) {
         ).apply {
             action = HiddifyPrefs.ACTION_STOP_VPN
         }
-        ContextCompat.startForegroundService(appContext, intent)
+        dispatchVpnCommand(
+            intent = intent,
+            phase = VpnConnectionState.DISCONNECTING,
+        )
+    }
+
+    private fun dispatchVpnCommand(
+        intent: Intent,
+        phase: VpnConnectionState,
+    ) {
+        state.updateConnectionState(value = phase)
+        try {
+            ContextCompat.startForegroundService(appContext, intent)
+        } catch (error: RuntimeException) {
+            state.updateConnectionState(value = VpnConnectionState.FAILED)
+            logger.append(4, "[SDK] VPN command could not be dispatched: ${error.javaClass.simpleName}")
+            throw error
+        }
     }
 }

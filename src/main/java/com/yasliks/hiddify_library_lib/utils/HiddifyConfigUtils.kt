@@ -414,11 +414,16 @@ class HiddifyConfigUtils(private val context: Context) {
         })
 
         if (sdk.settings.enableLocalProxy.value) {
+            val credentials = sdk.settings.readOrCreateLanProxyCredentials()
             inbounds.put(JSONObject().apply {
                 put("type", "mixed")
                 put("tag", "mixed-in")
                 put("listen", "0.0.0.0")
                 put("listen_port", 10808)
+                put("users", JSONArray().put(JSONObject().apply {
+                    put("username", credentials.username)
+                    put("password", credentials.password)
+                }))
                 put("sniff", true)
             })
         }

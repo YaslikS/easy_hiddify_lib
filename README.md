@@ -87,6 +87,9 @@ Add the required permissions and register the `HiddifyVpnService`:
             <intent-filter>
                 <action android:name="android.net.VpnService" />
             </intent-filter>
+            <meta-data
+                android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON"
+                android:value="false" />
         </service>
 
     </application>
@@ -112,7 +115,7 @@ class MainApplication : Application() {
 val hiddify = EasyHiddify.instance
 
 // Start VPN
-fun connectVpn(configUrl: String) {
+suspend fun connectVpn(configUrl: String) = withContext(Dispatchers.IO) {
     hiddify.startVpn(
         configStr = configUrl, // VLESS link, SS link, TROJAN link or JSON
         serverName = "My Server", // Title in notification
@@ -148,11 +151,14 @@ hiddify.settings.setCustomDirectDomains("ru, sberbank.com") // Bypass VPN for sp
 // 🚀 Performance & Features
 hiddify.settings.setEnableFakeIp(true)         // Instant DNS resolution for faster browsing
 hiddify.settings.setEnableMux(true)            // Multiplexing to save battery & reduce latency
-hiddify.settings.setEnableLocalProxy(true)     // Opens HTTP/SOCKS5 proxy on port 10808 for LAN sharing
+hiddify.settings.setEnableLocalProxy(true)     // Opens an authenticated HTTP/SOCKS5 proxy on port 10808
 
 // 📝 Logging
 hiddify.settings.setLogLevel("debug")          // trace, debug, info, warn, error, fatal
 ```
+
+Use `hiddify.settings.getLanProxyCredentials()` from a coroutine to obtain the
+username and the generated password for LAN clients.
 
 ## 📊 State, Logs & Traffic Monitoring (`Jetpack Compose / Coroutines`)
 You can subscribe to the VPN state and logs from anywhere in your app:

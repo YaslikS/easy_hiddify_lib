@@ -46,6 +46,8 @@ object HiddifyPrefs {
 
     /** Intent actions for VPN state control. */
     const val ACTION_STOP_VPN = "STOP_VPN_ACTION"
+    internal const val ACTION_START_VPN = "START_VPN_ACTION"
+    internal const val EXTRA_REQUEST_TOKEN = "vpn_request_token"
     const val ACTION_VPN_STATE = "VPN_STATE_UPDATE"
 
     /** Intent actions and extras for logging. */
@@ -55,6 +57,7 @@ object HiddifyPrefs {
     const val EXTRA_LOG_MESSAGE = "extra_log_message"
 
     const val EXTRA_IS_CONNECTED = "extra_connected"
+    const val EXTRA_CONNECTION_STATE = "extra_connection_state"
     const val COMMAND_SERVER_LISTEN_PORT = 6756
     const val DELAY_BEFORE_EXIT = 200L
 

@@ -6,7 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.VpnService
-import androidx.annotation.DrawableRes
+import android.os.Process
 import androidx.core.content.ContextCompat
 import com.hiddify.core.libbox.CommandClient
 import com.hiddify.core.libbox.CommandClientOptions
@@ -18,7 +18,9 @@ import com.yasliks.hiddify_library_lib.EasyHiddify
 import com.yasliks.hiddify_library_lib.core.HiddifyClientHandler
 import com.yasliks.hiddify_library_lib.core.HiddifyCommandHandler
 import com.yasliks.hiddify_library_lib.core.HiddifyPlatform
+import com.yasliks.hiddify_library_lib.model.VpnConnectionState
 import com.yasliks.hiddify_library_lib.prefs.HiddifyPrefs
+import com.yasliks.hiddify_library_lib.utils.VpnRequestFiles
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -28,21 +30,20 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.system.exitProcess
 import androidx.core.content.edit
 
 @SuppressLint("VpnServicePolicy")
 class HiddifyVpnService : VpnService() {
 
-    private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val serviceScope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
     private var commandServer: CommandServer? = null
     private var commandClient: CommandClient? = null
     private var platform: HiddifyPlatform? = null
     private val coreLock = Mutex()
-    private val stopping = AtomicBoolean(false)
 
+    private var connectionState = VpnConnectionState.DISCONNECTED
     private var isServiceRunning = false
+    private var latestStartId = 0
     private var currentServerId = 0
     private var currentServerName = ""
 
@@ -51,11 +52,7 @@ class HiddifyVpnService : VpnService() {
     private val stateRequestReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == HiddifyPrefs.ACTION_REQUEST_VPN_STATE) {
-                notifyStateChange(
-                    isConnected = isServiceRunning,
-                    serverId = currentServerId,
-                    serverName = currentServerName,
-                )
+                notifyStateChange()
             }
         }
     }
@@ -75,94 +72,60 @@ class HiddifyVpnService : VpnService() {
         flags: Int,
         startId: Int,
     ): Int {
-        if (intent?.action == HiddifyPrefs.ACTION_STOP_VPN) {
-            if (stopping.get()) return START_NOT_STICKY
-            sdk.logger.append(2, "[SERVICE] Received STOP command action")
-
-            val notification = sdk.notifications.createNotification(serverName = "")
-            startForeground(HiddifyPrefs.NOTIFICATION_ID, notification)
-
-            stopVpnInternal()
-            return START_NOT_STICKY
-        }
-
-        val configContent = intent?.getStringExtra(HiddifyPrefs.CONFIG_CONTENT) ?: ""
-        val serverName = intent?.getStringExtra(HiddifyPrefs.NAME_SERVER) ?: HiddifyPrefs.VPN
-        val serverId = intent?.getIntExtra(HiddifyPrefs.EXTRA_SERVER_ID, 0) ?: 0
-        val icon = intent?.getIntExtra(HiddifyPrefs.ICON_PUSH, 0) ?: 0
-        val appsList = intent?.getStringArrayExtra(HiddifyPrefs.APPS_LIST)
-        val isEnabledApps = intent?.getBooleanExtra(HiddifyPrefs.IS_ENABLED_APPS, false) ?: false
-        val disconnectText = intent?.getStringExtra(HiddifyPrefs.DISCONNECT_TEXT) ?: ""
-
-        sdk.logger.append(2, "[SERVICE] Service started with config length: ${configContent.length}")
-        if (configContent.isNotEmpty()) {
-            startVpn(
-                configContent = configContent,
-                serverName = serverName,
-                serverId = serverId,
-                icon = icon,
-                appsList = appsList?.toList() ?: emptyList(),
-                isEnabledApps = isEnabledApps,
-                disconnectText = disconnectText,
+        latestStartId = startId
+        if (!isServiceRunning) {
+            startForeground(
+                HiddifyPrefs.NOTIFICATION_ID,
+                sdk.notifications.createNotification(serverName = ""),
             )
-        } else {
-            sdk.logger.append(4, "[SERVICE ERROR] Received empty configuration!")
-            stopVpnInternal()
         }
-        return START_STICKY
-    }
 
-    private fun startVpn(
-        configContent: String,
-        serverName: String,
-        serverId: Int,
-        @DrawableRes icon: Int,
-        appsList: List<String>,
-        isEnabledApps: Boolean,
-        disconnectText: String,
-    ) {
-        if (stopping.get()) return
-        val notification = sdk.notifications.createNotification(
-            serverName = serverName,
-            icon = icon,
-            disconnectText = disconnectText,
-        )
-        if (!isServiceRunning) startForeground(HiddifyPrefs.NOTIFICATION_ID, notification)
-
-        serviceScope.launch(context = Dispatchers.Main.immediate) {
+        serviceScope.launch {
             coreLock.withLock {
-                if (stopping.get()) return@withLock
+                if (intent?.action != HiddifyPrefs.ACTION_START_VPN) {
+                    stopVpnInternal(startId = startId)
+                    return@withLock
+                }
+                connectionState = VpnConnectionState.CONNECTING
+                notifyStateChange()
                 try {
-                    withContext(context = Dispatchers.IO) {
-                        val hiddifyConfig = sdk.generator.generateConfig(configStr = configContent)
+                    val request = withContext(context = Dispatchers.IO) {
+                        val token = requireNotNull(intent.getStringExtra(HiddifyPrefs.EXTRA_REQUEST_TOKEN))
+                        val request = VpnRequestFiles(context = this@HiddifyVpnService).take(token = token)
+                        if (request.callerPid != Process.myPid()) {
+                            sdk.settings.applySnapshot(snapshot = request.settings)
+                        }
+                        val hiddifyConfig = sdk.generator.generateConfig(configStr = request.config)
                         val core = commandServer ?: createCommandServer()
                         checkNotNull(platform).updateApps(
-                            isEnabled = isEnabledApps,
-                            apps = appsList,
+                            isEnabled = request.isSplitTunnelingEnabled,
+                            apps = request.apps,
                         )
                         core.startOrReloadService(
                             hiddifyConfig,
                             OverrideOptions(),
                         )
                         if (commandClient == null) setupCommandClient()
-                        if (!stopping.get()) {
-                            saveVpnState(
-                                isRunning = true,
-                                serverId = serverId,
-                                serverName = serverName,
-                            )
-                        }
+                        saveVpnState(
+                            isRunning = true,
+                            serverId = request.serverId,
+                            serverName = request.serverName,
+                        )
+                        request
                     }
-                    if (stopping.get()) return@withLock
-                    currentServerId = serverId
-                    currentServerName = serverName
+                    currentServerId = request.serverId
+                    currentServerName = request.serverName
                     isServiceRunning = true
-                    startForeground(HiddifyPrefs.NOTIFICATION_ID, notification)
-                    notifyStateChange(
-                        isConnected = true,
-                        serverId = serverId,
-                        serverName = serverName,
+                    connectionState = VpnConnectionState.CONNECTED
+                    startForeground(
+                        HiddifyPrefs.NOTIFICATION_ID,
+                        sdk.notifications.createNotification(
+                            serverName = request.serverName,
+                            icon = request.icon,
+                            disconnectText = request.disconnectText,
+                        ),
                     )
+                    notifyStateChange()
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
@@ -170,10 +133,14 @@ class HiddifyVpnService : VpnService() {
                         level = 4,
                         message = "[SERVICE ERROR] Failed to load VPN config: ${error.message}",
                     )
-                    stopVpnInternal()
+                    stopVpnInternal(
+                        startId = startId,
+                        terminalState = VpnConnectionState.FAILED,
+                    )
                 }
             }
         }
+        return START_NOT_STICKY
     }
 
     private fun createCommandServer(): CommandServer {
@@ -230,59 +197,66 @@ class HiddifyVpnService : VpnService() {
         }
     }
 
-    private fun notifyStateChange(
-        isConnected: Boolean,
-        serverId: Int = currentServerId,
-        serverName: String = currentServerName,
-    ) {
+    private fun notifyStateChange() {
         val intent = Intent(HiddifyPrefs.ACTION_VPN_STATE).apply {
-            putExtra(HiddifyPrefs.EXTRA_IS_CONNECTED, isConnected)
-            putExtra(HiddifyPrefs.EXTRA_SERVER_ID, serverId)
-            putExtra(HiddifyPrefs.EXTRA_SERVER_NAME, serverName)
+            putExtra(HiddifyPrefs.EXTRA_IS_CONNECTED, isServiceRunning)
+            putExtra(HiddifyPrefs.EXTRA_CONNECTION_STATE, connectionState.name)
+            putExtra(HiddifyPrefs.EXTRA_SERVER_ID, currentServerId)
+            putExtra(HiddifyPrefs.EXTRA_SERVER_NAME, currentServerName)
             setPackage(packageName)
         }
         sendBroadcast(intent)
     }
 
-    private fun stopVpnInternal() {
-        if (!stopping.compareAndSet(false, true)) return
-        sdk.logger.append(2, "[SERVICE] Stopping VPN service...")
+    private suspend fun stopVpnInternal(
+        startId: Int,
+        terminalState: VpnConnectionState = VpnConnectionState.DISCONNECTED,
+    ) {
+        connectionState = VpnConnectionState.DISCONNECTING
+        notifyStateChange()
+        withContext(context = Dispatchers.IO) { closeCore() }
         isServiceRunning = false
-        notifyStateChange(
-            isConnected = false,
-            serverId = 0,
-            serverName = "",
-        )
-        stopForeground(STOP_FOREGROUND_REMOVE)
-
-        serviceScope.launch {
-            coreLock.withLock {
-                try {
-                    saveVpnState(
-                        isRunning = false,
-                        serverId = 0,
-                        serverName = "",
-                    )
-                    commandClient?.disconnect()
-                    commandServer?.closeService()
-                    commandServer?.close()
-                    sdk.logger.append(2, "[SERVICE] Core services closed cleanly")
-                } catch (e: Exception) {
-                    sdk.logger.append(4, "[SERVICE ERROR] Exception while stopping VPN: ${e.message}")
-                } finally {
-                    stopSelf()
-                    sdk.logger.append(2, "[SERVICE] VPN stopped. Exiting process...")
-                    Thread.sleep(HiddifyPrefs.DELAY_BEFORE_EXIT)
-                    exitProcess(0)
-                }
-            }
+        currentServerId = 0
+        currentServerName = ""
+        connectionState = terminalState
+        notifyStateChange()
+        if (startId == latestStartId && stopSelfResult(startId)) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
         }
+    }
+
+    private fun closeCore() {
+        val client = commandClient
+        val server = commandServer
+        val oldPlatform = platform
+        commandClient = null
+        commandServer = null
+        platform = null
+
+        runCatching { client?.disconnect() }.onFailure {
+            sdk.logger.append(3, "[SERVICE] Failed to disconnect the core client.")
+        }
+        runCatching { server?.closeService() }.onFailure {
+            sdk.logger.append(3, "[SERVICE] Failed to close the core service.")
+        }
+        runCatching { server?.close() }.onFailure {
+            sdk.logger.append(3, "[SERVICE] Failed to close the command server.")
+        }
+        oldPlatform?.closeTunnel()
+        runCatching {
+            saveVpnState(
+                isRunning = false,
+                serverId = 0,
+                serverName = "",
+            )
+        }.onFailure { sdk.logger.append(3, "[SERVICE] Failed to clear saved VPN state.") }
     }
 
     override fun onRevoke() {
         sdk.logger.append(2, "[SERVICE] VPN revoked by system")
-        stopVpnInternal()
-        super.onRevoke()
+        serviceScope.launch {
+            coreLock.withLock { stopVpnInternal(startId = latestStartId) }
+        }
     }
 
     override fun onDestroy() {
@@ -290,6 +264,18 @@ class HiddifyVpnService : VpnService() {
             unregisterReceiver(stateRequestReceiver)
         } catch (_: Exception) {}
         serviceScope.cancel()
+        if (connectionState.isTransitioning || isServiceRunning) {
+            CoroutineScope(Dispatchers.Main.immediate).launch {
+                coreLock.withLock {
+                    withContext(context = Dispatchers.IO) { closeCore() }
+                    isServiceRunning = false
+                    currentServerId = 0
+                    currentServerName = ""
+                    connectionState = VpnConnectionState.DISCONNECTED
+                    notifyStateChange()
+                }
+            }
+        }
         super.onDestroy()
     }
 }

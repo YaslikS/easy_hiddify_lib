@@ -13,6 +13,7 @@ import com.hiddify.core.libbox.Notification
 import com.hiddify.core.libbox.OutboundGroup
 import com.hiddify.core.libbox.StatusMessage
 import com.yasliks.hiddify_library_lib.model.TrafficStats
+import com.yasliks.hiddify_library_lib.model.VpnConnectionState
 import com.yasliks.hiddify_library_lib.prefs.HiddifyPrefs
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,6 +22,11 @@ class HiddifyStateUtils(private val context: Context) {
 
     private val _connected = MutableStateFlow(checkInitialConnected())
     val connected = _connected.asStateFlow()
+
+    private val _connectionState = MutableStateFlow(
+        if (_connected.value) VpnConnectionState.CONNECTED else VpnConnectionState.DISCONNECTED,
+    )
+    val connectionState = _connectionState.asStateFlow()
 
     private val _activeServerId = MutableStateFlow(checkInitialServerId())
     val activeServerId = _activeServerId.asStateFlow()
@@ -57,18 +63,24 @@ class HiddifyStateUtils(private val context: Context) {
                         val serverId = intent.getIntExtra(HiddifyPrefs.EXTRA_SERVER_ID, 0)
                         val serverName = intent.getStringExtra(HiddifyPrefs.EXTRA_SERVER_NAME) ?: ""
 
+                        val phase = VpnConnectionState.entries.firstOrNull {
+                            it.name == intent.getStringExtra(HiddifyPrefs.EXTRA_CONNECTION_STATE)
+                        }
                         _connected.value = isConnected
                         if (isConnected) {
-                            if (serverId != 0) _activeServerId.value = serverId
-                            if (serverName.isNotEmpty()) _activeServerName.value = serverName
+                            _activeServerId.value = serverId.takeIf { it != 0 }
+                            _activeServerName.value = serverName
                         } else {
                             resetLocal()
                         }
+                        _connectionState.value = phase ?: if (isConnected) {
+                            VpnConnectionState.CONNECTED
+                        } else {
+                            VpnConnectionState.DISCONNECTED
+                        }
                     }
                     HiddifyPrefs.ACTION_VPN_TRAFFIC -> {
-                        if (!_connected.value) {
-                            _connected.value = true
-                        }
+                        if (!_connected.value) return
                         val uplink = intent.getLongExtra(HiddifyPrefs.EXTRA_UPLINK_SPEED, 0L)
                         val downlink = intent.getLongExtra(HiddifyPrefs.EXTRA_DOWNLINK_SPEED, 0L)
                         val uplinkTotal = intent.getLongExtra(HiddifyPrefs.EXTRA_UPLINK_TOTAL, 0L)
@@ -138,8 +150,8 @@ class HiddifyStateUtils(private val context: Context) {
         _notification.value = value
     }
 
-    internal fun updateConnected(value: Boolean) {
-        _connected.value = value
+    internal fun updateConnectionState(value: VpnConnectionState) {
+        _connectionState.value = value
     }
 
     internal fun updateStatus(message: StatusMessage?) {
