@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import androidx.annotation.DrawableRes
 import androidx.core.app.NotificationCompat
+import androidx.core.graphics.drawable.toBitmap
 import com.hiddify.core.libbox.Libbox
 import com.hiddify.core.libbox.Notification
 import com.yasliks.easy_hiddify_lib.R
@@ -23,6 +24,29 @@ class HiddifyNotificationUtils(
     var currentIcon = 0
     private var currentServerName = ""
     private var currentDisconnectText = ""
+
+    private val appIcon by lazy {
+        context.applicationInfo.takeIf { it.icon != 0 }?.let { info ->
+            val size = (64 * context.resources.displayMetrics.density).toInt().coerceAtLeast(1)
+            context.packageManager.getApplicationIcon(info).toBitmap(
+                width = size,
+                height = size,
+            )
+        }
+    }
+
+    private val openAppPendingIntent by lazy {
+        context.packageManager.getLaunchIntentForPackage(context.packageName)?.let { launchIntent ->
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            launchIntent.putExtra(HiddifyPrefs.EXTRA_OPENED_FROM_VPN_NOTIFICATION, true)
+            PendingIntent.getActivity(
+                /* context = */ context,
+                /* requestCode = */ 1,
+                /* intent = */ launchIntent,
+                /* flags = */ PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        }
+    }
 
     @SuppressLint("ObsoleteSdkInt")
     fun createNotification(
@@ -71,7 +95,7 @@ class HiddifyNotificationUtils(
         val totalLine = context.getString(R.string.total,"⬇️ $totalDownStr || ⬆️ $totalUpStr")
         val fullText = "$speedLine\n$totalLine"
 
-        val iconToSet = if (icon != 0) icon else if (currentIcon != 0) currentIcon else R.drawable.outline_vpn_lock_24
+        val iconToSet = currentIcon.takeIf { it != 0 } ?: R.drawable.ic_vpn_shield_24
 
         val stopIntent = Intent(context, HiddifyVpnService::class.java).apply {
             action = HiddifyPrefs.ACTION_STOP_VPN
@@ -98,6 +122,8 @@ class HiddifyNotificationUtils(
 
         return NotificationCompat.Builder(context, HiddifyPrefs.CHANNEL_ID)
             .setSmallIcon(iconToSet)
+            .setLargeIcon(appIcon)
+            .setContentIntent(openAppPendingIntent)
             .setContentTitle(title)
             .setContentText(speedLine)
             .setColor(android.graphics.Color.parseColor("#4CAF50"))
