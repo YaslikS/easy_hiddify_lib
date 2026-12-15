@@ -6,6 +6,12 @@ import android.util.Base64
 import androidx.core.net.toUri
 import com.yasliks.easy_hiddify_lib.R
 import com.yasliks.hiddify_library_lib.EasyHiddify
+import com.yasliks.hiddify_library_lib.model.BuiltInRoutingRule
+import com.yasliks.hiddify_library_lib.model.BalancerStrategy
+import com.yasliks.hiddify_library_lib.model.TunnelIpMode
+import com.yasliks.hiddify_library_lib.model.RoutingAction
+import com.yasliks.hiddify_library_lib.model.RoutingMatch
+import com.yasliks.hiddify_library_lib.model.RoutingRegion
 import com.yasliks.hiddify_library_lib.prefs.HiddifyPrefs
 import com.yasliks.hiddify_library_lib.prefs.HiddifyPrefs.HY2_START_CONFIG
 import com.yasliks.hiddify_library_lib.prefs.HiddifyPrefs.HYSTERIA2_START_CONFIG
@@ -14,10 +20,50 @@ import com.yasliks.hiddify_library_lib.prefs.HiddifyPrefs.TROJAN_START_CONFIG
 import com.yasliks.hiddify_library_lib.prefs.HiddifyPrefs.VLESS_START_CONFIG
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URI
 
 class HiddifyConfigUtils(private val context: Context) {
 
     private val sdk get() = EasyHiddify.instance
+
+    internal fun generateSubscriptionConfig(
+        config: String,
+        alternatives: List<String>,
+        balancerStrategy: BalancerStrategy?,
+    ): String? {
+        if (alternatives.isEmpty() || config.trimStart().startsWith(char = '{')) return null
+        val base = JSONObject(generateConfig(configStr = config))
+        val outbounds = base.optJSONArray("outbounds") ?: return null
+        val primary = outbounds.getJSONObject(0)
+        val candidates = listOf(element = primary) + alternatives.distinct()
+            .filterNot { it == config || it.trimStart().startsWith(char = '{') }
+            .mapNotNull { link ->
+                JSONObject(generateConfig(configStr = link)).optJSONArray("outbounds")?.optJSONObject(0)
+            }
+        if (candidates.size < 2) return null
+        val tags = JSONArray()
+        val group = JSONObject().apply {
+            put("type", if (balancerStrategy != null) "balancer" else "urltest")
+            put("tag", "proxy")
+            put("outbounds", tags)
+            if (balancerStrategy != null) {
+                put("strategy", balancerStrategy.configValue)
+                put("delay_acceptable_ratio", 2)
+            } else {
+                put("interval", "3m")
+                put("tolerance", 50)
+            }
+            put("interrupt_exist_connections", false)
+        }
+        outbounds.put(0, group)
+        candidates.forEachIndexed { index, candidate ->
+            val tag = "subscription-$index"
+            tags.put(tag)
+            outbounds.put(candidate.put("tag", tag))
+        }
+        base.put("route", buildRouteObject(serverHosts = candidates.map { it.optString("server") }))
+        return base.toString()
+    }
 
     /**
      * Main entry point to parse a raw configuration string.
@@ -362,37 +408,59 @@ class HiddifyConfigUtils(private val context: Context) {
      * Incorporates custom DNS server and Fake IP capabilities based on user settings.
      */
     private fun buildDnsObject(): JSONObject {
-        val dnsObject = JSONObject().apply {
+        val options = sdk.settings.dnsOptions.value
+        val ipMode = sdk.settings.tunnelIpMode.value
+        val remote = checkNotNull(DnsEndpoint.parse(input = options.remote))
+        val direct = checkNotNull(DnsEndpoint.parse(input = options.direct))
+        val clientDnsStrategy = when (ipMode) {
+            TunnelIpMode.IPV4_ONLY, TunnelIpMode.IPV6_ONLY -> ipMode.dnsStrategy
+            TunnelIpMode.PREFER_IPV4, TunnelIpMode.PREFER_IPV6 -> options.remoteStrategy.configValue ?: ipMode.dnsStrategy
+        }
+        return JSONObject().apply {
             put("servers", JSONArray().apply {
-                put(JSONObject().apply {
-                    put("type", "https")
-                    put("tag", "dns-remote")
-                    put("server", sdk.settings.dnsServer.value)
-                    put("detour", "proxy")
-                })
-                put(JSONObject().apply {
-                    put("type", "https")
-                    put("tag", "dns-backup")
-                    put("server", "1.1.1.1")
-                    put("detour", "proxy")
-                })
-                put(JSONObject().apply {
-                    put("type", "udp")
-                    put("tag", "dns-direct")
-                    put("server", sdk.settings.dnsServer.value)
-                })
+                put(remote.toServer(tag = "dns-remote", detour = "proxy", resolver = "dns-direct"))
+                put(direct.toServer(tag = "dns-direct", resolver = "dns-bootstrap"))
+                if (direct.needsResolver) {
+                    put(JSONObject().put("type", "local").put("tag", "dns-bootstrap"))
+                }
+                if (sdk.settings.enableFakeIp.value) {
+                    put(JSONObject().apply {
+                        put("type", "fakeip")
+                        put("tag", "dns-fakeip")
+                        put("inet4_range", "198.18.0.0/15")
+                        put("inet6_range", "fc00::/18")
+                    })
+                }
             })
-            put("strategy", "ipv4_only")
-
+            put("final", "dns-remote")
+            put("strategy", clientDnsStrategy)
             if (sdk.settings.enableFakeIp.value) {
-                put("fakeip", JSONObject().apply {
-                    put("enabled", true)
-                    put("inet4_range", "198.18.0.0/15")
-                    put("inet6_range", "fc00::/18")
-                })
+                put("rules", JSONArray().put(JSONObject().apply {
+                    put("query_type", JSONArray().apply {
+                        if (ipMode.ipv4) put("A")
+                        if (ipMode.ipv6) put("AAAA")
+                    })
+                    put("action", "route")
+                    put("server", "dns-fakeip")
+                }))
             }
         }
-        return dnsObject
+    }
+
+    private fun DnsEndpointAddress.toServer(
+        tag: String,
+        resolver: String,
+        detour: String? = null,
+    ) = JSONObject().apply {
+        put("type", type)
+        put("tag", tag)
+        host?.let {
+            put("server", it)
+            port?.let { port -> put("server_port", port) }
+            path?.let { path -> put("path", path) }
+            detour?.let { route -> put("detour", route) }
+            if (needsResolver) put("domain_resolver", resolver)
+        }
     }
 
     /**
@@ -402,33 +470,55 @@ class HiddifyConfigUtils(private val context: Context) {
      */
     private fun buildInboundsObject(): JSONArray {
         val inbounds = JSONArray()
+        val ipMode = sdk.settings.tunnelIpMode.value
 
-        inbounds.put(JSONObject().apply {
+        if (!sdk.settings.proxyOnly.value) inbounds.put(JSONObject().apply {
             put("type", "tun")
             put("tag", "tun-in")
-            put("address", JSONArray().put("172.19.0.1/30"))
+            put("address", JSONArray().apply {
+                if (ipMode.ipv4) put("172.19.0.1/30")
+                if (ipMode.ipv6) put("fdfe:dcba:9876::1/126")
+            })
             put("mtu", 1400)
             put("auto_route", true)
             put("strict_route", sdk.settings.strictRoute.value)
-            put("stack", "gvisor")
+            sdk.settings.tunStack.value.configValue?.let { put("stack", it) }
         })
 
-        if (sdk.settings.enableLocalProxy.value) {
-            val credentials = sdk.settings.readOrCreateLanProxyCredentials()
-            inbounds.put(JSONObject().apply {
-                put("type", "mixed")
-                put("tag", "mixed-in")
-                put("listen", "0.0.0.0")
-                put("listen_port", 10808)
-                put("users", JSONArray().put(JSONObject().apply {
-                    put("username", credentials.username)
-                    put("password", credentials.password)
-                }))
-                put("sniff", true)
-            })
-        }
+        val proxy = sdk.settings.proxyOptions.value
+        if (sdk.settings.proxyOnly.value || proxy.localEnabled) inbounds.put(buildProxyInbound(
+            tag = "loopback-proxy",
+            address = "127.0.0.1",
+            port = proxy.localPort,
+            requirePassword = proxy.requireLocalPassword,
+        ))
+        if (sdk.settings.enableLocalProxy.value) inbounds.put(buildProxyInbound(
+            tag = "mixed-in",
+            address = "0.0.0.0",
+            port = proxy.lanPort,
+            requirePassword = true,
+        ))
 
         return inbounds
+    }
+
+    private fun buildProxyInbound(
+        tag: String,
+        address: String,
+        port: Int,
+        requirePassword: Boolean,
+    ) = JSONObject().apply {
+        put("type", "mixed")
+        put("tag", tag)
+        put("listen", address)
+        put("listen_port", port)
+        if (requirePassword) {
+            val credentials = sdk.settings.readOrCreateLanProxyCredentials()
+            put("users", JSONArray().put(JSONObject().apply {
+                put("username", credentials.username)
+                put("password", credentials.password)
+            }))
+        }
     }
 
     /**
@@ -436,21 +526,71 @@ class HiddifyConfigUtils(private val context: Context) {
      * Adds the primary proxy connection, direct, DNS, and an optional block outbound for AdBlock.
      */
     private fun buildOutbounds(outbounds: JSONArray, proxy: JSONObject) {
+        val tls = proxy.optJSONObject("tls")
+        if (tls?.optBoolean("enabled") == true &&
+            !tls.has("reality") && proxy.optString("type") in setOf(VLESS_START_CONFIG, TROJAN_START_CONFIG)
+        ) {
+            val padding = sdk.settings.tlsPadding.value
+            val utls = tls.optJSONObject("utls")
+            val usePadding = padding.enabled && utls?.optBoolean("enabled") == true &&
+                !utls.optString("fingerprint").startsWith("random", ignoreCase = true)
+            if (sdk.settings.mixedCaseSni.value || usePadding) {
+                tls.put("tls_tricks", JSONObject().apply {
+                    if (sdk.settings.mixedCaseSni.value) put("mixedcase_sni", true)
+                    if (usePadding) {
+                        put("padding_mode", "random")
+                        put("padding_size", if (padding.size.first == padding.size.last) {
+                            padding.size.first.toString()
+                        } else {
+                            "${padding.size.first}-${padding.size.last}"
+                        })
+                    }
+                })
+            }
+            val fragmentation = sdk.settings.tlsFragmentation.value
+            if (fragmentation.enabled) {
+                proxy.put("tls_fragment", JSONObject().apply {
+                    put("enabled", true)
+                    put("size", "${fragmentation.size.first}-${fragmentation.size.last}")
+                    put("sleep", "${fragmentation.delayMs.first}-${fragmentation.delayMs.last}")
+                    if (fragmentation.lastWrite == 0) {
+                        put("method", "tlsHello")
+                    } else {
+                        put("method", "range")
+                        put("range", "1-${fragmentation.lastWrite}")
+                    }
+                })
+            }
+        }
         outbounds.put(proxy)
         outbounds.put(JSONObject().put("type", "direct").put("tag", "direct"))
         outbounds.put(JSONObject().put("type", "dns").put("tag", "dns-out"))
 
-        if (sdk.settings.enableAdBlock.value) {
-            outbounds.put(JSONObject().put("type", "block").put("tag", "block"))
-        }
     }
 
     /**
      * Builds the routing rules block.
      * Integrates AdBlock categories, custom direct domain rules, and Bypass LAN rules.
      */
-    private fun buildRouteObject(serverHost: String): JSONObject {
+    private fun buildRouteObject(serverHost: String): JSONObject =
+        buildRouteObject(serverHosts = listOf(element = serverHost))
+
+    private fun buildRouteObject(serverHosts: List<String>): JSONObject {
         val routeRules = JSONArray()
+        val remoteRuleSets = JSONArray()
+        val ruleSetTags = mutableMapOf<String, String>()
+
+        fun registerRuleSet(url: String): String = ruleSetTags.getOrPut(key = url) {
+            val tag = "remote-rules-${remoteRuleSets.length()}"
+            remoteRuleSets.put(JSONObject().apply {
+                put("type", "remote")
+                put("tag", tag)
+                put("format", if (URI(url).path.endsWith(".srs", ignoreCase = true)) "binary" else "source")
+                put("url", url)
+                put("download_detour", "proxy")
+            })
+            tag
+        }
 
         routeRules.put(JSONObject().apply {
             put("action", "sniff")
@@ -469,45 +609,105 @@ class HiddifyConfigUtils(private val context: Context) {
         })
 
         // Protection from the routing loop
-        if (serverHost.matches(Regex("""^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$"""))) {
+        val serverCidrs = serverHosts.distinct().filter {
+            it.matches(Regex("""^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$"""))
+        }.map { "$it/32" }
+        if (serverCidrs.isNotEmpty()) {
             routeRules.put(JSONObject().apply {
-                put("ip_cidr", JSONArray().put("$serverHost/32"))
+                put("ip_cidr", JSONArray(serverCidrs))
                 put("outbound", "direct")
             })
         }
 
-        if (sdk.settings.enableAdBlock.value) {
+        if (sdk.settings.resolveDestination.value) {
             routeRules.put(JSONObject().apply {
-                put("geosite", JSONArray().put("category-ads-all"))
-                put("outbound", "block")
+                put("action", "resolve")
+                // Use a real DNS transport even when ordinary DNS rules return FakeIP addresses.
+                put("server", "dns-remote")
             })
         }
 
-        val customDomainsStr = sdk.settings.customDirectDomains.value
-        if (customDomainsStr.isNotBlank()) {
-            val domainsList = customDomainsStr.split(",")
+        val customRules = sdk.settings.routingRules.value.filter { it.enabled }.associate { rule ->
+            rule.id to JSONObject().apply {
+                val field = when (rule.match) {
+                    RoutingMatch.DOMAIN -> "domain"
+                    RoutingMatch.DOMAIN_SUFFIX -> "domain_suffix"
+                    RoutingMatch.IP_CIDR -> "ip_cidr"
+                    RoutingMatch.RULE_SET_URL -> "rule_set"
+                }
+                put(field, JSONArray().put(
+                    if (rule.match == RoutingMatch.RULE_SET_URL) registerRuleSet(url = rule.value) else rule.value,
+                ))
+                when (rule.action) {
+                    RoutingAction.DIRECT -> {
+                        put("action", "route")
+                        put("outbound", "direct")
+                    }
+                    RoutingAction.PROXY -> {
+                        put("action", "route")
+                        put("outbound", "proxy")
+                    }
+                    RoutingAction.BLOCK -> put("action", "reject")
+                }
+            }
+        }
+
+        val builtInRules = buildMap {
+            if (sdk.settings.enableAdBlock.value) {
+                put(BuiltInRoutingRule.AD_BLOCK.id, JSONObject().apply {
+                    put("rule_set", JSONArray().put(registerRuleSet(url = "$GEOSITE_ROOT/geosite-category-ads-all.srs")))
+                    put("action", "reject")
+                })
+            }
+            val domains = sdk.settings.customDirectDomains.value.split(",")
                 .map { it.trim().removePrefix("*.") }
                 .filter { it.isNotEmpty() }
-
-            if (domainsList.isNotEmpty()) {
-                routeRules.put(JSONObject().apply {
-                    put("domain_suffix", JSONArray(domainsList))
+            if (sdk.settings.directDomainsEnabled.value && domains.isNotEmpty()) {
+                put(BuiltInRoutingRule.DIRECT_DOMAINS.id, JSONObject().apply {
+                    put("domain_suffix", JSONArray(domains))
+                    put("outbound", "direct")
+                })
+            }
+            if (sdk.settings.bypassLan.value) {
+                put(BuiltInRoutingRule.BYPASS_LAN.id, JSONObject().apply {
+                    put("outbound", "direct")
+                    put("ip_cidr", JSONArray().apply {
+                        put("192.168.0.0/16")
+                        put("10.0.0.0/8")
+                        put("172.16.0.0/12")
+                        put("fc00::/7")
+                        put("fe80::/10")
+                    })
+                })
+            }
+            if (sdk.settings.androidServices.value) {
+                val androidRuleSets = JSONArray()
+                    .put(registerRuleSet(url = "$GEOSITE_ROOT/geosite-android.srs"))
+                    .put(registerRuleSet(url = "$GEOSITE_ROOT/geosite-googlefcm.srs"))
+                val androidDomains = JSONArray().put("android.com").put("mtalk.google.com")
+                put(BuiltInRoutingRule.ANDROID_SERVICES.id, JSONObject().apply {
+                    put("type", "logical")
+                    put("mode", "or")
+                    put("rules", JSONArray()
+                        .put(JSONObject().put("rule_set", androidRuleSets))
+                        .put(JSONObject().put("domain_suffix", androidDomains)))
+                    put("action", "route")
+                    put("outbound", "direct")
+                })
+            }
+            val region = sdk.settings.routingRegion.value
+            if (sdk.settings.bypassRegion.value && region != RoutingRegion.NONE) {
+                put(BuiltInRoutingRule.BYPASS_REGION.id, JSONObject().apply {
+                    put("rule_set", JSONArray()
+                        .put(registerRuleSet(url = "$COUNTRY_RULES_ROOT/geosite-${region.code}.srs"))
+                        .put(registerRuleSet(url = "$COUNTRY_RULES_ROOT/geoip-${region.code}.srs")))
+                    put("action", "route")
                     put("outbound", "direct")
                 })
             }
         }
-
-        if (sdk.settings.bypassLan.value) {
-            routeRules.put(JSONObject().apply {
-                put("outbound", "direct")
-                put("ip_cidr", JSONArray().apply {
-                    put("192.168.0.0/16")
-                    put("10.0.0.0/8")
-                    put("172.16.0.0/12")
-                    put("fc00::/7")
-                    put("fe80::/10")
-                })
-            })
+        for (id in sdk.settings.orderedRoutingIds()) {
+            (builtInRules[id] ?: customRules[id])?.let { routeRules.put(it) }
         }
 
         routeRules.put(JSONObject().apply {
@@ -517,8 +717,17 @@ class HiddifyConfigUtils(private val context: Context) {
 
         return JSONObject().apply {
             put("rules", routeRules)
+            if (remoteRuleSets.length() > 0) put("rule_set", remoteRuleSets)
             put("final", "proxy")
-            put("default_domain_resolver", "dns-direct")
+            put("default_domain_resolver", JSONObject().apply {
+                put("server", "dns-direct")
+                sdk.settings.dnsOptions.value.directStrategy.configValue?.let { put("strategy", it) }
+            })
         }
+    }
+
+    private companion object {
+        const val GEOSITE_ROOT = "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set"
+        const val COUNTRY_RULES_ROOT = "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/country"
     }
 }

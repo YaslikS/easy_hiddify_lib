@@ -1,5 +1,7 @@
 package com.yasliks.hiddify_library_lib
 
+import com.yasliks.hiddify_library_lib.model.AppRoutingMode
+import com.yasliks.hiddify_library_lib.model.BalancerStrategy
 import android.content.Context
 import android.content.Intent
 import android.os.Process
@@ -88,25 +90,90 @@ class EasyHiddify private constructor(context: Context) {
         appsList: List<String> = emptyList(),
         isEnabledApps: Boolean = false,
         disconnectText: String = appContext.getString(R.string.disconnect_push_button_text),
+    ) = startVpnWithAppRouting(
+        configStr = configStr,
+        serverName = serverName,
+        icon = icon,
+        serverId = serverId,
+        appsList = appsList,
+        appRoutingMode = if (isEnabledApps) AppRoutingMode.ONLY_SELECTED else AppRoutingMode.ALL,
+        disconnectText = disconnectText,
+    )
+
+    fun startVpnWithAppRouting(
+        configStr: String,
+        appRoutingMode: AppRoutingMode,
+        serverName: String = HiddifyPrefs.SERVER,
+        @DrawableRes icon: Int = 0,
+        serverId: Int = 0,
+        appsList: List<String> = emptyList(),
+        disconnectText: String = appContext.getString(R.string.disconnect_push_button_text),
+    ) = startVpnWithSubscriptionRouting(
+        configStr = configStr,
+        appRoutingMode = appRoutingMode,
+        serverName = serverName,
+        icon = icon,
+        serverId = serverId,
+        appsList = appsList,
+        disconnectText = disconnectText,
+        alternativeConfigs = emptyList(),
+    )
+
+    fun startVpnWithSubscriptionRouting(
+        configStr: String,
+        appRoutingMode: AppRoutingMode,
+        alternativeConfigs: List<String>,
+        serverName: String = HiddifyPrefs.SERVER,
+        @DrawableRes icon: Int = 0,
+        serverId: Int = 0,
+        appsList: List<String> = emptyList(),
+        disconnectText: String = appContext.getString(R.string.disconnect_push_button_text),
+        roundRobin: Boolean = false,
+    ) = startVpnWithSubscriptionRouting(
+        configStr = configStr,
+        appRoutingMode = appRoutingMode,
+        alternativeConfigs = alternativeConfigs,
+        balancerStrategy = if (roundRobin) BalancerStrategy.ROUND_ROBIN else null,
+        serverName = serverName,
+        icon = icon,
+        serverId = serverId,
+        appsList = appsList,
+        disconnectText = disconnectText,
+    )
+
+    fun startVpnWithSubscriptionRouting(
+        configStr: String,
+        appRoutingMode: AppRoutingMode,
+        alternativeConfigs: List<String>,
+        balancerStrategy: BalancerStrategy?,
+        serverName: String = HiddifyPrefs.SERVER,
+        @DrawableRes icon: Int = 0,
+        serverId: Int = 0,
+        appsList: List<String> = emptyList(),
+        disconnectText: String = appContext.getString(R.string.disconnect_push_button_text),
     ) {
-        logger.append(2, "[SDK] Requesting VPN start. Apps count: ${appsList.size}, split tunneling enabled: $isEnabledApps")
+        logger.append(2, "[SDK] Requesting VPN start. Apps count: ${appsList.size}, routing mode: $appRoutingMode")
 
         state.updateConnectionState(value = VpnConnectionState.CONNECTING)
         val files = VpnRequestFiles(context = appContext)
         var token: String? = null
         try {
             require(configStr.isNotBlank()) { "Missing VPN configuration." }
-            require(!isEnabledApps || appsList.isNotEmpty()) { "No applications selected for VPN." }
+            require(appRoutingMode != AppRoutingMode.ONLY_SELECTED || appsList.isNotEmpty()) {
+                "No applications selected for VPN."
+            }
             token = files.write(request = VpnStartRequest(
                 config = configStr,
                 serverName = serverName,
                 icon = icon,
                 serverId = serverId,
                 apps = appsList,
-                isSplitTunnelingEnabled = isEnabledApps,
+                appRoutingMode = appRoutingMode,
                 disconnectText = disconnectText,
                 settings = settings.snapshot(),
                 callerPid = Process.myPid(),
+                alternativeConfigs = alternativeConfigs,
+                balancerStrategy = balancerStrategy,
             ))
             val intent = Intent(appContext, HiddifyVpnService::class.java).apply {
                 action = HiddifyPrefs.ACTION_START_VPN

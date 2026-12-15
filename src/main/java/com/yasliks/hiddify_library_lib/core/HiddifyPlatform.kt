@@ -1,5 +1,6 @@
 package com.yasliks.hiddify_library_lib.core
 
+import com.yasliks.hiddify_library_lib.model.AppRoutingMode
 import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.PackageManager
@@ -45,21 +46,21 @@ class HiddifyPlatform internal constructor(
         private set
     @Volatile
     private var appSelection = AppSelection(
-        isEnabled = isEnabledApps,
+        mode = if (isEnabledApps) AppRoutingMode.ONLY_SELECTED else AppRoutingMode.ALL,
         apps = appsList,
     )
 
     private data class AppSelection(
-        val isEnabled: Boolean,
+        val mode: AppRoutingMode,
         val apps: List<String>,
     )
 
     internal fun updateApps(
-        isEnabled: Boolean,
+        mode: AppRoutingMode,
         apps: List<String>,
     ) {
         appSelection = AppSelection(
-            isEnabled = isEnabled,
+            mode = mode,
             apps = apps,
         )
     }
@@ -74,39 +75,47 @@ class HiddifyPlatform internal constructor(
     @Synchronized
     override fun openTun(options: TunOptions): Int {
         val service = checkNotNull(service) { "TUN is unavailable for URL tests" }
-        val (isEnabledApps, appsList) = appSelection
+        val (appRoutingMode, appsList) = appSelection
         val customMtu = sdk.settings.mtu.value
         val mtu = if (customMtu > 0) customMtu else HiddifyPrefs.BASE_MTU
 
         sdk.logger.append(2, "[PLATFORM] openTun called from core. MTU: $mtu, AutoRoute: ${options.autoRoute}")
 
+        check(appRoutingMode == AppRoutingMode.ALL || options.autoRoute) {
+            "App-based split tunneling requires automatic TUN routing."
+        }
         val builder = service.Builder()
-        if (!isEnabledApps) {
-            try {
-                // Exclude the application itself (and all its processes, including :vpn) from the tunnel
+        when (appRoutingMode) {
+            AppRoutingMode.ALL -> builder.addDisallowedApplication(service.packageName)
+            AppRoutingMode.ONLY_SELECTED -> builder.addSelectedApps(listApps = appsList)
+            AppRoutingMode.BYPASS_SELECTED -> {
                 builder.addDisallowedApplication(service.packageName)
-                sdk.logger.append(2, "[PLATFORM] Disallowed self package from VPN: ${service.packageName}")
-            } catch (e: Exception) {
-                val err = service.getString(R.string.failed_to_disallow, e.message ?: "")
-                sdk.logger.append(3, "[PLATFORM WARNING] $err")
+                for (app in appsList.distinct()) {
+                    if (app.isBlank() || app == service.packageName) continue
+                    try {
+                        builder.addDisallowedApplication(app)
+                    } catch (_: PackageManager.NameNotFoundException) {
+                        // The app may have been uninstalled after the selection was read.
+                    }
+                }
             }
         }
-        check(!isEnabledApps || options.autoRoute) { "App-based split tunneling requires automatic TUN routing." }
 
         builder.setSession(HiddifyPrefs.HIDDIFY_SMALL)
         builder.setMtu(mtu)
 
         // Setting up IP addresses
         val inet4 = options.inet4Address
+        val hasIpv4 = inet4.hasNext()
         while (inet4.hasNext()) {
             val addr = inet4.next()
             builder.addAddress(addr.address(), addr.prefix())
             sdk.logger.append(2, "[PLATFORM] IPv4 added: ${addr.address()}/${addr.prefix()}")
         }
 
-        val isIpv6Enabled = sdk.settings.enableIPv6.value
-        if (isIpv6Enabled) {
-            val inet6 = options.inet6Address
+        val inet6 = options.inet6Address
+        val hasIpv6 = sdk.settings.tunnelIpMode.value.ipv6 && inet6.hasNext()
+        if (hasIpv6) {
             while (inet6.hasNext()) {
                 val addr = inet6.next()
                 builder.addAddress(addr.address(), addr.prefix())
@@ -115,31 +124,36 @@ class HiddifyPlatform internal constructor(
         }
 
         // DNS Configuration
-        val rawDns = try {
+        val coreDns = try {
             val dnsIter = options.dnsServerAddress
-            if (dnsIter != null && dnsIter.hasNext()) dnsIter.next() else null
-        } catch (_: Exception) { null }
+            buildList {
+                while (dnsIter != null && dnsIter.hasNext()) {
+                    DnsServerAddress.fromEndpoint(endpoint = dnsIter.next())?.let { add(it) }
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
 
-        val dnsAddress = sequenceOf(
-            rawDns?.let { DnsServerAddress.fromEndpoint(endpoint = it) },
-            sdk.settings.dnsServer.value,
-            HiddifyPrefs.BASE_DNS_SERVER,
-        ).filterNotNull().first { isIpv6Enabled || ':' !in it }
+        val dnsAddress = (coreDns + sdk.settings.dnsServer.value).firstOrNull {
+            if (':' in it) hasIpv6 else hasIpv4
+        } ?: if (hasIpv4) HiddifyPrefs.BASE_DNS_SERVER else "2606:4700:4700::1111"
         builder.addDnsServer(dnsAddress)
 
         if (options.autoRoute) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                val inet4RouteAddress = options.inet4RouteAddress
-                if (inet4RouteAddress.hasNext()) {
-                    while (inet4RouteAddress.hasNext()) {
-                        builder.addRoute(inet4RouteAddress.next().toIpPrefix())
+                if (hasIpv4) {
+                    val inet4RouteAddress = options.inet4RouteAddress
+                    if (inet4RouteAddress.hasNext()) {
+                        while (inet4RouteAddress.hasNext()) {
+                            builder.addRoute(inet4RouteAddress.next().toIpPrefix())
+                        }
+                    } else {
+                        builder.addRoute(HiddifyPrefs.BASE_ROUTE, 0)
                     }
-                } else {
-                    builder.addRoute(HiddifyPrefs.BASE_ROUTE, 0)
                 }
 
-                // IPv6 routing only if enabled
-                if (isIpv6Enabled) {
+                if (hasIpv6) {
                     val inet6RouteAddress = options.inet6RouteAddress
                     if (inet6RouteAddress.hasNext()) {
                         while (inet6RouteAddress.hasNext()) {
@@ -150,11 +164,10 @@ class HiddifyPlatform internal constructor(
                     }
                 }
             } else {
-                builder.addRoute(HiddifyPrefs.BASE_ROUTE, 0)
-                if (isIpv6Enabled) builder.addRoute(HiddifyPrefs.ZERO_ROUTE, 0)
+                if (hasIpv4) builder.addRoute(HiddifyPrefs.BASE_ROUTE, 0)
+                if (hasIpv6) builder.addRoute(HiddifyPrefs.ZERO_ROUTE, 0)
             }
 
-            if (isEnabledApps) builder.addSelectedApps(listApps = appsList)
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -270,7 +283,8 @@ class HiddifyPlatform internal constructor(
     override fun closeNeighborMonitor(listener: NeighborUpdateListener?) {}
     override fun systemCertificates(): StringIterator? = null
     override fun underNetworkExtension(): Boolean = false
-    override fun usePlatformAutoDetectInterfaceControl(): Boolean = true
+    override fun usePlatformAutoDetectInterfaceControl(): Boolean =
+        probeNetwork != null || !sdk.settings.proxyOnly.value
     override fun autoDetectInterfaceControl(fd: Int) {
         if (probeNetwork != null) {
             ParcelFileDescriptor.fromFd(fd).use { probeNetwork.bindSocket(it.fileDescriptor) }

@@ -1,5 +1,7 @@
 package com.yasliks.hiddify_library_lib.service
 
+import com.yasliks.easy_hiddify_lib.R
+
 import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -105,16 +107,44 @@ class HiddifyVpnService : VpnService() {
                         val token = requireNotNull(intent.getStringExtra(HiddifyPrefs.EXTRA_REQUEST_TOKEN))
                         val request = VpnRequestFiles(context = this@HiddifyVpnService).take(token = token)
                         applySettings(preparedRequest = request)
-                        val config = sdk.generator.generateConfig(configStr = request.config)
-                        val inbounds = JSONObject(config).optJSONArray("inbounds")
-                        check(inbounds != null && (0 until inbounds.length()).any { index ->
-                            inbounds.optJSONObject(index)?.optString("type") == "tun"
-                        }) {
-                            "The configuration has no TUN inbound."
+                        val proxyOnly = sdk.settings.proxyOnly.value
+                        check(!proxyOnly || !request.config.trimStart().startsWith(char = '{')) {
+                            "Proxy-only mode requires a supported server link."
                         }
+                        val subscriptionConfig = try {
+                            sdk.generator.generateSubscriptionConfig(
+                                config = request.config,
+                                alternatives = request.alternativeConfigs,
+                                balancerStrategy = request.balancerStrategy,
+                            )?.also { Libbox.checkConfig(it) }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            sdk.logger.append(3, "[SERVICE] Auto-selection config rejected; using the selected server.")
+                            null
+                        }
+                        val config = subscriptionConfig ?: sdk.generator.generateConfig(configStr = request.config)
+                        val inbounds = JSONObject(config).optJSONArray("inbounds")
+                        checkNotNull(inbounds) { "The configuration has no inbounds." }
+                        val hasTun = (0 until inbounds.length()).any {
+                            inbounds.optJSONObject(it)?.optString("type") == "tun"
+                        }
+                        check(hasTun != proxyOnly) { "The configuration does not match the service mode." }
+                        if (proxyOnly) {
+                            check((0 until inbounds.length()).any {
+                                inbounds.optJSONObject(it)?.optString("tag") == "loopback-proxy"
+                            }) { "The configuration has no local proxy inbound." }
+                        }
+                        val serverName = if (subscriptionConfig == null) request.serverName
+                            else getString(R.string.subscription_auto_server_name, request.serverName)
                         PreparedVpnRequest(
-                            request = request,
+                            request = if (proxyOnly) {
+                                request.copy(serverName = getString(R.string.proxy_only_server_name, serverName))
+                            } else {
+                                request.copy(serverName = serverName)
+                            },
                             coreConfig = config,
+                            proxyOnly = proxyOnly,
                         )
                     }
                     replacementStarted = true
@@ -180,12 +210,16 @@ class HiddifyVpnService : VpnService() {
         val vpnPlatform = checkNotNull(platform)
         val previousGeneration = vpnPlatform.tunnelGeneration
         vpnPlatform.updateApps(
-            isEnabled = request.isSplitTunnelingEnabled,
+            mode = request.appRoutingMode,
             apps = request.apps,
         )
         core.startOrReloadService(prepared.coreConfig, OverrideOptions())
-        check(vpnPlatform.tunnelGeneration > previousGeneration) {
-            "The core did not establish a TUN interface."
+        if (prepared.proxyOnly) {
+            vpnPlatform.closeTunnel()
+        } else {
+            check(vpnPlatform.tunnelGeneration > previousGeneration) {
+                "The core did not establish a TUN interface."
+            }
         }
         if (commandClient == null) setupCommandClient()
         saveVpnState(

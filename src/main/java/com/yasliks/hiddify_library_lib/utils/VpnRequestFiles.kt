@@ -1,6 +1,8 @@
 package com.yasliks.hiddify_library_lib.utils
 
 import android.content.Context
+import com.yasliks.hiddify_library_lib.model.AppRoutingMode
+import com.yasliks.hiddify_library_lib.model.BalancerStrategy
 import com.yasliks.hiddify_library_lib.model.VpnStartRequest
 import org.json.JSONArray
 import org.json.JSONObject
@@ -20,11 +22,14 @@ internal class VpnRequestFiles(context: Context) {
         try {
             file.writeText(JSONObject().apply {
                 put("config", request.config)
+                put("alternativeConfigs", JSONArray(request.alternativeConfigs))
+                put("balancerStrategy", request.balancerStrategy?.name)
+                put("roundRobin", request.balancerStrategy == BalancerStrategy.ROUND_ROBIN)
                 put("serverName", request.serverName)
                 put("icon", request.icon)
                 put("serverId", request.serverId)
                 put("apps", JSONArray(request.apps))
-                put("splitTunnelingEnabled", request.isSplitTunnelingEnabled)
+                put("appRoutingMode", request.appRoutingMode.name)
                 put("disconnectText", request.disconnectText)
                 put("settings", request.settings)
                 put("callerPid", request.callerPid)
@@ -46,11 +51,22 @@ internal class VpnRequestFiles(context: Context) {
         val apps = json.getJSONArray("apps")
         return VpnStartRequest(
             config = json.getString("config"),
+            alternativeConfigs = json.optJSONArray("alternativeConfigs")?.let { configs ->
+                List(size = configs.length(), init = configs::getString)
+            }.orEmpty(),
+            balancerStrategy = BalancerStrategy.entries.firstOrNull { it.name == json.optString("balancerStrategy") }
+                ?: BalancerStrategy.ROUND_ROBIN.takeIf { json.optBoolean("roundRobin", false) },
             serverName = json.getString("serverName"),
             icon = json.getInt("icon"),
             serverId = json.getInt("serverId"),
             apps = List(size = apps.length(), init = apps::getString),
-            isSplitTunnelingEnabled = json.getBoolean("splitTunnelingEnabled"),
+            appRoutingMode = if (json.has("appRoutingMode")) {
+                AppRoutingMode.valueOf(json.getString("appRoutingMode"))
+            } else if (json.getBoolean("splitTunnelingEnabled")) {
+                AppRoutingMode.ONLY_SELECTED
+            } else {
+                AppRoutingMode.ALL
+            },
             disconnectText = json.getString("disconnectText"),
             settings = json.getJSONObject("settings"),
             callerPid = json.getInt("callerPid"),
