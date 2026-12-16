@@ -4,3 +4,6 @@
 /.gradle/
 javaclasses.txt
 ktclasses.txt
+
+# Local agent instructions
+AGENTS.md
