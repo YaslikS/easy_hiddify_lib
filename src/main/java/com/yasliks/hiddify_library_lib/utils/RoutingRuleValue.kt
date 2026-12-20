@@ -6,6 +6,9 @@ import java.net.URI
 import java.util.Locale
 
 object RoutingRuleValue {
+    private val geoIpName = Regex("[a-z]{2}")
+    private val geoSiteName = Regex("[a-z0-9][a-z0-9_-]{0,127}(@[a-z0-9][a-z0-9_-]{0,63})?")
+
     fun normalize(
         match: RoutingMatch,
         input: String,
@@ -16,8 +19,28 @@ object RoutingRuleValue {
             RoutingMatch.DOMAIN_SUFFIX -> domain(value = value.removePrefix("*.").removePrefix("."))
             RoutingMatch.IP_CIDR -> cidr(value = value)
             RoutingMatch.RULE_SET_URL -> ruleSetUrl(value = value)
+            RoutingMatch.GEOIP -> value.geoName(prefix = "geoip", pattern = geoIpName)
+            RoutingMatch.GEOSITE -> value.geoName(prefix = "geosite", pattern = geoSiteName)
         }
     }
+
+    internal fun remoteRuleSet(
+        match: RoutingMatch,
+        value: String,
+    ): String? = when (match) {
+        RoutingMatch.RULE_SET_URL -> value
+        RoutingMatch.GEOIP, RoutingMatch.GEOSITE -> normalize(match = match, input = value)?.let { name ->
+            val type = match.name.lowercase(Locale.ROOT)
+            "https://raw.githubusercontent.com/SagerNet/sing-$type/rule-set/$type-$name.srs"
+        }
+        else -> null
+    }
+
+    private fun String.geoName(
+        prefix: String,
+        pattern: Regex,
+    ): String? = lowercase(Locale.ROOT).removePrefix("$prefix:").removePrefix("$prefix-")
+        .takeIf { pattern.matches(it) }
 
     private fun ruleSetUrl(value: String): String? {
         if (value.length > 2048) return null

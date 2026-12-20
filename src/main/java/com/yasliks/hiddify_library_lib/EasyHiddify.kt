@@ -25,6 +25,7 @@ import go.Seq
 import java.io.IOException
 
 class EasyHiddify private constructor(context: Context) {
+    val coreVersion: String get() = Libbox.version()
 
     private val appContext = context.applicationContext
 

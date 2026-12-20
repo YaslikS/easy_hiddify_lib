@@ -633,10 +633,11 @@ class HiddifyConfigUtils(private val context: Context) {
                     RoutingMatch.DOMAIN -> "domain"
                     RoutingMatch.DOMAIN_SUFFIX -> "domain_suffix"
                     RoutingMatch.IP_CIDR -> "ip_cidr"
-                    RoutingMatch.RULE_SET_URL -> "rule_set"
+                    RoutingMatch.RULE_SET_URL, RoutingMatch.GEOIP, RoutingMatch.GEOSITE -> "rule_set"
                 }
                 put(field, JSONArray().put(
-                    if (rule.match == RoutingMatch.RULE_SET_URL) registerRuleSet(url = rule.value) else rule.value,
+                    RoutingRuleValue.remoteRuleSet(match = rule.match, value = rule.value)
+                        ?.let { registerRuleSet(url = it) } ?: rule.value,
                 ))
                 when (rule.action) {
                     RoutingAction.DIRECT -> {
