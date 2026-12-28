@@ -34,11 +34,11 @@ import org.json.JSONArray
  */
 class HiddifySettingsUtils(private val context: Context) {
 
-    internal fun snapshot(): JSONObject = JSONObject().apply {
+    internal fun snapshot(subscriptionRules: List<RoutingRule> = emptyList()): JSONObject = JSONObject().apply {
         put(HiddifyPrefs.KEY_DNS_SERVER, dnsServer.value)
         put(DNS_OPTIONS, dnsOptions.value.toJson())
-        put(ROUTING_RULES, routingRules.value.toRoutingRulesJson())
-        put(ROUTING_ORDER, JSONArray(routingOrder.value))
+        put(ROUTING_RULES, (subscriptionRules + routingRules.value).toRoutingRulesJson())
+        put(ROUTING_ORDER, JSONArray(subscriptionRules.map { it.id } + routingOrder.value))
         put(DIRECT_DOMAINS_ENABLED, directDomainsEnabled.value)
         put(ANDROID_SERVICES, androidServices.value)
         put(ROUTING_REGION, routingRegion.value.code)

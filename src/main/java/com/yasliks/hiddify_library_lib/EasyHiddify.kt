@@ -152,6 +152,30 @@ class EasyHiddify private constructor(context: Context) {
         serverId: Int = 0,
         appsList: List<String> = emptyList(),
         disconnectText: String = appContext.getString(R.string.disconnect_push_button_text),
+    ) = startVpnWithSubscriptionRouting(
+        configStr = configStr,
+        appRoutingMode = appRoutingMode,
+        alternativeConfigs = alternativeConfigs,
+        balancerStrategy = balancerStrategy,
+        subscriptionRules = emptyList(),
+        serverName = serverName,
+        icon = icon,
+        serverId = serverId,
+        appsList = appsList,
+        disconnectText = disconnectText,
+    )
+
+    fun startVpnWithSubscriptionRouting(
+        configStr: String,
+        appRoutingMode: AppRoutingMode,
+        alternativeConfigs: List<String>,
+        balancerStrategy: BalancerStrategy?,
+        subscriptionRules: List<com.yasliks.hiddify_library_lib.model.RoutingRule>,
+        serverName: String = HiddifyPrefs.SERVER,
+        @DrawableRes icon: Int = 0,
+        serverId: Int = 0,
+        appsList: List<String> = emptyList(),
+        disconnectText: String = appContext.getString(R.string.disconnect_push_button_text),
     ) {
         logger.append(2, "[SDK] Requesting VPN start. Apps count: ${appsList.size}, routing mode: $appRoutingMode")
 
@@ -171,7 +195,7 @@ class EasyHiddify private constructor(context: Context) {
                 apps = appsList,
                 appRoutingMode = appRoutingMode,
                 disconnectText = disconnectText,
-                settings = settings.snapshot(),
+                settings = settings.snapshot(subscriptionRules = subscriptionRules),
                 callerPid = Process.myPid(),
                 alternativeConfigs = alternativeConfigs,
                 balancerStrategy = balancerStrategy,
