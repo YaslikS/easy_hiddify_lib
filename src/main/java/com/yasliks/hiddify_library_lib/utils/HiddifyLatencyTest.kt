@@ -61,16 +61,36 @@ class HiddifyLatencyTest internal constructor(
     suspend fun measureBatch(
         configs: List<String>,
         onResult: suspend (index: Int, result: LatencyResult) -> Unit,
+    ) = measureBatch(
+        configs = configs,
+        url = "https://www.gstatic.com/generate_204",
+        timeoutMillis = PROBE_TIMEOUT_MS,
+        onResult = onResult,
+    )
+
+    suspend fun measureBatch(
+        configs: List<String>,
+        url: String,
+        timeoutMillis: Long,
+        onResult: suspend (index: Int, result: LatencyResult) -> Unit,
     ) {
+        require(timeoutMillis in 1_000L..15_000L)
+        val address = java.net.URI(url)
+        require(address.scheme.equals("https", ignoreCase = true) && address.host != null &&
+            address.rawUserInfo == null && address.rawFragment == null)
         require(configs.size <= MAX_BATCH_SIZE)
         require(configs.size <= 1 || configs.none { it.trimStart().startsWith(char = '{') })
         if (configs.isEmpty()) return
-        probeResults(configs = configs).collect { (index, result) ->
+        probeResults(configs = configs, url = url, timeoutMillis = timeoutMillis).collect { (index, result) ->
             onResult(index, result)
         }
     }
 
-    private fun probeResults(configs: List<String>) = channelFlow {
+    private fun probeResults(
+        configs: List<String>,
+        url: String,
+        timeoutMillis: Long,
+    ) = channelFlow {
         val reported = ConcurrentHashMap.newKeySet<Int>()
         suspend fun report(
             index: Int,
@@ -82,9 +102,9 @@ class HiddifyLatencyTest internal constructor(
             try {
                 check(isMainProcess())
                 val probe = if (configs.size == 1) {
-                    singleProbe(config = configs.single())
+                    singleProbe(config = configs.single(), url = url)
                 } else {
-                    batchProbe(configs = configs)
+                    batchProbe(configs = configs, url = url)
                 }
                 configs.indices.filterNot { it in probe.targets.values }.forEach {
                     report(
@@ -94,6 +114,7 @@ class HiddifyLatencyTest internal constructor(
                 }
                 runProbe(
                     probe = probe,
+                    timeoutMillis = timeoutMillis,
                     onResult = ::report,
                 )
             } catch (cancelled: CancellationException) {
@@ -114,7 +135,7 @@ class HiddifyLatencyTest internal constructor(
         val targets: Map<String, Int>,
     )
 
-    private fun singleProbe(config: String): Probe {
+    private fun singleProbe(config: String, url: String): Probe {
         val generated = JSONObject(generator.generateConfig(configStr = config))
         val outbounds = generated.getJSONArray("outbounds")
         val originalRoute = generated.optJSONObject("route")
@@ -134,6 +155,7 @@ class HiddifyLatencyTest internal constructor(
         addProbeGroup(
             outbounds = probeOutbounds,
             targets = listOf(element = target),
+            url = url,
         )
         val probeConfig = JSONObject().apply {
             put("log", JSONObject().put("disabled", true))
@@ -150,7 +172,7 @@ class HiddifyLatencyTest internal constructor(
         )
     }
 
-    private fun batchProbe(configs: List<String>): Probe {
+    private fun batchProbe(configs: List<String>, url: String): Probe {
         val outbounds = JSONArray()
         val targets = linkedMapOf<String, Int>()
         var resolver: JSONObject? = null
@@ -174,6 +196,7 @@ class HiddifyLatencyTest internal constructor(
         addProbeGroup(
             outbounds = outbounds,
             targets = targets.keys.toList(),
+            url = url,
         )
         return Probe(
             config = JSONObject().apply {
@@ -191,17 +214,19 @@ class HiddifyLatencyTest internal constructor(
     private fun addProbeGroup(
         outbounds: JSONArray,
         targets: List<String>,
+        url: String,
     ) {
         outbounds.put(JSONObject().apply {
             put("type", "urltest")
             put("tag", PROBE_TAG)
             put("outbounds", JSONArray(targets))
-            put("url", "https://www.gstatic.com/generate_204")
+            put("url", url)
         })
     }
 
     private suspend fun runProbe(
         probe: Probe,
+        timeoutMillis: Long,
         onResult: suspend (index: Int, result: LatencyResult) -> Unit,
     ) {
         val network = checkNotNull(findPhysicalNetwork())
@@ -242,7 +267,7 @@ class HiddifyLatencyTest internal constructor(
                         for ((tag, result) in results) launch {
                             onResult(
                                 probe.targets.getValue(tag),
-                                withTimeoutOrNull(timeMillis = PROBE_TIMEOUT_MS) { result.await() }
+                                 withTimeoutOrNull(timeMillis = timeoutMillis) { result.await() }
                                     ?: LatencyResult.NoResponse,
                             )
                         }
