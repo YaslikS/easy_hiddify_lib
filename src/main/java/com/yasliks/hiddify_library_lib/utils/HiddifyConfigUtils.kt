@@ -491,13 +491,33 @@ class HiddifyConfigUtils(private val context: Context) {
             address = "127.0.0.1",
             port = proxy.localPort,
             requirePassword = proxy.requireLocalPassword,
+            type = if (proxy.localHttpPort == null) "mixed" else "socks",
         ))
+        if (sdk.settings.proxyOnly.value || proxy.localEnabled) proxy.localHttpPort?.let { port ->
+            inbounds.put(buildProxyInbound(
+                tag = "loopback-http",
+                address = "127.0.0.1",
+                port = port,
+                requirePassword = proxy.requireLocalPassword,
+                type = "http",
+            ))
+        }
         if (sdk.settings.enableLocalProxy.value) inbounds.put(buildProxyInbound(
             tag = "mixed-in",
             address = "0.0.0.0",
             port = proxy.lanPort,
             requirePassword = true,
+            type = if (proxy.lanHttpPort == null) "mixed" else "socks",
         ))
+        if (sdk.settings.enableLocalProxy.value) proxy.lanHttpPort?.let { port ->
+            inbounds.put(buildProxyInbound(
+                tag = "lan-http",
+                address = "0.0.0.0",
+                port = port,
+                requirePassword = true,
+                type = "http",
+            ))
+        }
 
         return inbounds
     }
@@ -507,8 +527,9 @@ class HiddifyConfigUtils(private val context: Context) {
         address: String,
         port: Int,
         requirePassword: Boolean,
+        type: String,
     ) = JSONObject().apply {
-        put("type", "mixed")
+        put("type", type)
         put("tag", tag)
         put("listen", address)
         put("listen_port", port)

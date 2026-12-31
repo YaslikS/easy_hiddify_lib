@@ -51,6 +51,7 @@ class HiddifySettingsUtils(private val context: Context) {
         put(HiddifyPrefs.KEY_STRICT_ROUTE, strictRoute.value)
         put(TUN_STACK, tunStack.value.name)
         put(PROXY_OPTIONS, proxyOptions.value.toJson())
+        put(EXCLUDED_ROUTES, excludedRoutes.value)
         put(PROXY_ONLY, proxyOnly.value)
         put(TLS_FRAGMENTATION, tlsFragmentation.value.toJson())
         put(MIXED_CASE_SNI, mixedCaseSni.value)
@@ -86,6 +87,7 @@ class HiddifySettingsUtils(private val context: Context) {
         _strictRoute.value = snapshot.getBoolean(HiddifyPrefs.KEY_STRICT_ROUTE)
         _tunStack.value = readTunStack(name = snapshot.optString(TUN_STACK))
         _proxyOptions.value = readProxyOptions(json = snapshot.optJSONObject(PROXY_OPTIONS))
+        _excludedRoutes.value = snapshot.optString(EXCLUDED_ROUTES)
         _proxyOnly.value = snapshot.optBoolean(PROXY_ONLY, false)
         _tlsFragmentation.value = readTlsFragmentation(json = snapshot.optJSONObject(TLS_FRAGMENTATION))
         _mixedCaseSni.value = snapshot.optBoolean(MIXED_CASE_SNI, false)
@@ -391,6 +393,8 @@ class HiddifySettingsUtils(private val context: Context) {
         json = prefs.getString(PROXY_OPTIONS, null)?.let { runCatching { JSONObject(it) }.getOrNull() },
     ))
     val proxyOptions = _proxyOptions.asStateFlow()
+    private val _excludedRoutes = MutableStateFlow(prefs.getString(EXCLUDED_ROUTES, "").orEmpty())
+    val excludedRoutes = _excludedRoutes.asStateFlow()
     private val _proxyOnly = MutableStateFlow(prefs.getBoolean(PROXY_ONLY, false))
     val proxyOnly = _proxyOnly.asStateFlow()
     private val _tlsFragmentation = MutableStateFlow(readTlsFragmentation(
@@ -464,6 +468,11 @@ class HiddifySettingsUtils(private val context: Context) {
         _proxyOptions.value = options
     }
 
+    fun setExcludedRoutes(value: String) {
+        prefs.edit { putString(EXCLUDED_ROUTES, value) }
+        _excludedRoutes.value = value
+    }
+
     private fun readProxyOptions(json: JSONObject?): ProxyOptions {
         val defaults = ProxyOptions()
         if (json == null) return defaults
@@ -472,6 +481,8 @@ class HiddifySettingsUtils(private val context: Context) {
             requireLocalPassword = json.optBoolean("requireLocalPassword"),
             localPort = json.optInt("localPort", defaults.localPort),
             lanPort = json.optInt("lanPort", defaults.lanPort),
+            localHttpPort = if (json.has("localHttpPort")) json.optInt("localHttpPort") else null,
+            lanHttpPort = if (json.has("lanHttpPort")) json.optInt("lanHttpPort") else null,
         ).takeIf { it.isValid } ?: defaults
     }
 
@@ -480,6 +491,8 @@ class HiddifySettingsUtils(private val context: Context) {
         put("requireLocalPassword", requireLocalPassword)
         put("localPort", localPort)
         put("lanPort", lanPort)
+        localHttpPort?.let { put("localHttpPort", it) }
+        lanHttpPort?.let { put("lanHttpPort", it) }
     }
 
     fun setTunStack(stack: TunStack) {
@@ -590,6 +603,7 @@ class HiddifySettingsUtils(private val context: Context) {
         const val PROXY_ONLY = "proxy_only"
         const val TLS_FRAGMENTATION = "tls_fragmentation"
         const val MIXED_CASE_SNI = "tls_mixed_case_sni"
+        private const val EXCLUDED_ROUTES = "excluded_routes"
         const val TLS_PADDING = "tls_padding"
     }
 

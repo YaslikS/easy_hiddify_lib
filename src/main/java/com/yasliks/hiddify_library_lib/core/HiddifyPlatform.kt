@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
+import android.net.InetAddresses
 import android.net.IpPrefix
 import android.net.Network
 import android.net.VpnService
@@ -161,6 +162,12 @@ class HiddifyPlatform internal constructor(
                         }
                     } else {
                         builder.addRoute(HiddifyPrefs.ZERO_ROUTE, 0)
+                    }
+                }
+                for (route in sdk.settings.excludedRoutes.value.lineSequence().filter { it.isNotBlank() }) {
+                    val address = InetAddresses.parseNumericAddress(route.substringBefore('/'))
+                    if (if (address.address.size == 4) hasIpv4 else hasIpv6) {
+                        builder.excludeRoute(IpPrefix(address, route.substringAfter('/').toInt()))
                     }
                 }
             } else {
