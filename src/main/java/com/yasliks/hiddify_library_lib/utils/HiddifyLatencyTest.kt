@@ -1,5 +1,6 @@
 package com.yasliks.hiddify_library_lib.utils
 
+import android.util.Log
 import android.app.ActivityManager
 import android.app.Application
 import android.content.Context
@@ -118,7 +119,11 @@ class HiddifyLatencyTest internal constructor(
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
+            } catch (failure: Exception) {
+                Log.w(
+                    "HiddifyLatency",
+                    "Could not complete latency batch (profiles: ${configs.size}, ${failure.javaClass.simpleName})",
+                )
                 configs.indices.forEach {
                     report(
                         index = it,

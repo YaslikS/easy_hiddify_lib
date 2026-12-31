@@ -11,12 +11,14 @@ import android.net.VpnService
 import android.os.Binder
 import android.os.IBinder
 import android.os.Process
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.hiddify.core.CoreStoppedListener
 import com.hiddify.core.clearCoreStoppedListener
 import com.hiddify.core.setCoreStoppedListener
 import com.yasliks.hiddify_library_lib.EasyHiddify
 import com.yasliks.hiddify_library_lib.core.CoreMessage
+import com.yasliks.hiddify_library_lib.core.CoreConfigRejected
 import com.yasliks.hiddify_library_lib.core.CoreSession
 import com.yasliks.hiddify_library_lib.core.HiddifyPlatform
 import com.yasliks.hiddify_library_lib.model.VpnConnectionState
@@ -178,9 +180,11 @@ class HiddifyVpnService : VpnService() {
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
+                    val reason = if (error is CoreConfigRejected) "config rejection code ${error.code}"
+                        else error.javaClass.simpleName
                     sdk.logger.append(
                         level = 4,
-                        message = "[SERVICE ERROR] Failed to load VPN config: ${error.message}",
+                        message = "[SERVICE] VPN startup failed ($reason).",
                     )
                     if (previous != null && restoreTunnel(
                             previous = previous,
@@ -212,6 +216,7 @@ class HiddifyVpnService : VpnService() {
     }
 
     private fun startTunnel(prepared: PreparedVpnRequest) {
+        val startedAt = SystemClock.elapsedRealtime()
         val request = prepared.request
         closeCore()
         val vpnPlatform = HiddifyPlatform(service = this)
@@ -248,6 +253,11 @@ class HiddifyVpnService : VpnService() {
             }
         }
         observeCore(core = core)
+        sdk.logger.append(
+            level = 2,
+            message = "[SERVICE] ${if (prepared.proxyOnly) "Proxy" else "VPN"} started in " +
+                "${SystemClock.elapsedRealtime() - startedAt} ms (app routing: ${request.appRoutingMode}).",
+        )
         saveVpnState(
             isRunning = true,
             serverId = request.serverId,
@@ -292,9 +302,26 @@ class HiddifyVpnService : VpnService() {
 
     private fun observeCore(core: CoreSession) {
         trafficJob = serviceScope.launch(context = Dispatchers.IO) {
+            var consecutiveFailures = 0
             while (isActive) {
                 delay(timeMillis = 1_000)
-                val traffic = runCatching { core.traffic() }.getOrNull() ?: continue
+                val traffic = try {
+                    core.traffic()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    if (isActive && consecutiveFailures < 3) {
+                        consecutiveFailures++
+                        if (consecutiveFailures == 3) {
+                            sdk.logger.append(3, "[SERVICE] Traffic statistics unavailable (${failure.javaClass.simpleName}).")
+                        }
+                    }
+                    continue
+                }
+                if (consecutiveFailures == 3) {
+                    sdk.logger.append(2, "[SERVICE] Traffic statistics recovered.")
+                }
+                consecutiveFailures = 0
                 withContext(context = Dispatchers.Main.immediate) {
                     if (coreSession !== core || !isServiceRunning) return@withContext
                     sdk.state.updateStatus(message = traffic)

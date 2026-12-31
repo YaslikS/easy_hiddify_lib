@@ -60,7 +60,7 @@ internal class CoreSession private constructor(
                 when (update.number(1)) {
                     2L, 5L, 6L -> return
                     0L -> if (update.number(2) != 0L) {
-                        error("The core rejected the configuration (code ${update.number(2)}).")
+                        throw CoreConfigRejected(code = update.number(2))
                     }
                 }
             }
@@ -229,6 +229,8 @@ internal class CoreSession private constructor(
         }
     }
 }
+
+internal class CoreConfigRejected(val code: Long) : IllegalStateException("The core rejected the configuration.")
 
 /** The narrow subset of hcore.proto consumed by the SDK. */
 internal class CoreMessage(bytes: ByteArray) {
