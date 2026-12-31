@@ -11,8 +11,8 @@ import android.os.Bundle
 import androidx.annotation.DrawableRes
 import androidx.core.app.NotificationCompat
 import androidx.core.graphics.drawable.toBitmap
-import com.hiddify.core.libbox.Libbox
-import com.hiddify.core.libbox.Notification
+import com.hiddify.core.formatBytes
+import com.hiddify.core.Notification
 import com.yasliks.easy_hiddify_lib.R
 import com.yasliks.hiddify_library_lib.prefs.HiddifyPrefs
 import com.yasliks.hiddify_library_lib.service.HiddifyVpnService
@@ -86,10 +86,10 @@ class HiddifyNotificationUtils(
 
         val title = notification?.title ?: currentServerName.ifEmpty { HiddifyPrefs.VPN }
 
-        val downSpeedStr = "${Libbox.formatBytes(downlinkSpeed)}/s"
-        val upSpeedStr = "${Libbox.formatBytes(uplinkSpeed)}/s"
-        val totalDownStr = Libbox.formatBytes(downlinkTotal)
-        val totalUpStr = Libbox.formatBytes(uplinkTotal)
+        val downSpeedStr = "${formatBytes(length = downlinkSpeed)}/s"
+        val upSpeedStr = "${formatBytes(length = uplinkSpeed)}/s"
+        val totalDownStr = formatBytes(length = downlinkTotal)
+        val totalUpStr = formatBytes(length = uplinkTotal)
 
         val speedLine = context.getString(R.string.speed, "⬇️ $downSpeedStr || ⬆️ $upSpeedStr")
         val totalLine = context.getString(R.string.total,"⬇️ $totalDownStr || ⬆️ $totalUpStr")

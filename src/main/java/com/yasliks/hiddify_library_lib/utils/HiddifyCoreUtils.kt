@@ -1,9 +1,9 @@
 package com.yasliks.hiddify_library_lib.utils
 
 import android.content.Context
-import com.hiddify.core.libbox.Libbox
 import com.yasliks.hiddify_library_lib.prefs.HiddifyPrefs
 import java.io.File
+import java.security.SecureRandom
 
 class HiddifyCoreUtils(private val context: Context) {
 
@@ -20,6 +20,8 @@ class HiddifyCoreUtils(private val context: Context) {
     }
 
     fun generateSecret(): String {
-        return Libbox.randomHex(HiddifyPrefs.LENGH_RANDOM_HEX).value
+        val bytes = ByteArray(HiddifyPrefs.LENGH_RANDOM_HEX / 2)
+        SecureRandom().nextBytes(bytes)
+        return bytes.joinToString(separator = "") { "%02x".format(it) }
     }
 }

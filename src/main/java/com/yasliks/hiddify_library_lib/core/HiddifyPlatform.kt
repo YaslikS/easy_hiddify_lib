@@ -14,7 +14,7 @@ import android.os.Process
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import androidx.annotation.RequiresApi
-import com.hiddify.core.libbox.*
+import com.hiddify.core.*
 import com.yasliks.easy_hiddify_lib.R
 import com.yasliks.hiddify_library_lib.EasyHiddify
 import com.yasliks.hiddify_library_lib.prefs.HiddifyPrefs
@@ -66,13 +66,6 @@ class HiddifyPlatform internal constructor(
         )
     }
 
-    private class StringArrayIterator(private val items: List<String>) : StringIterator {
-        private var index = 0
-        override fun hasNext(): Boolean = index < items.size
-        override fun len(): Int = items.size
-        override fun next(): String = items[index++]
-    }
-
     @Synchronized
     override fun openTun(options: TunOptions): Int {
         val service = checkNotNull(service) { "TUN is unavailable for URL tests" }
@@ -107,34 +100,21 @@ class HiddifyPlatform internal constructor(
 
         // Setting up IP addresses
         val inet4 = options.inet4Address
-        val hasIpv4 = inet4.hasNext()
-        while (inet4.hasNext()) {
-            val addr = inet4.next()
-            builder.addAddress(addr.address(), addr.prefix())
-            sdk.logger.append(2, "[PLATFORM] IPv4 added: ${addr.address()}/${addr.prefix()}")
+        val hasIpv4 = inet4.isNotEmpty()
+        for (addr in inet4) {
+            builder.addAddress(addr.address, addr.prefix)
         }
 
         val inet6 = options.inet6Address
-        val hasIpv6 = sdk.settings.tunnelIpMode.value.ipv6 && inet6.hasNext()
+        val hasIpv6 = sdk.settings.tunnelIpMode.value.ipv6 && inet6.isNotEmpty()
         if (hasIpv6) {
-            while (inet6.hasNext()) {
-                val addr = inet6.next()
-                builder.addAddress(addr.address(), addr.prefix())
-                sdk.logger.append(2, "[PLATFORM] IPv6 added: ${addr.address()}/${addr.prefix()}")
+            for (addr in inet6) {
+                builder.addAddress(addr.address, addr.prefix)
             }
         }
 
         // DNS Configuration
-        val coreDns = try {
-            val dnsIter = options.dnsServerAddress
-            buildList {
-                while (dnsIter != null && dnsIter.hasNext()) {
-                    DnsServerAddress.fromEndpoint(endpoint = dnsIter.next())?.let { add(it) }
-                }
-            }
-        } catch (_: Exception) {
-            emptyList()
-        }
+        val coreDns = options.dnsServerAddress.mapNotNull { DnsServerAddress.fromEndpoint(endpoint = it) }
 
         val dnsAddress = (coreDns + sdk.settings.dnsServer.value).firstOrNull {
             if (':' in it) hasIpv6 else hasIpv4
@@ -145,10 +125,8 @@ class HiddifyPlatform internal constructor(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 if (hasIpv4) {
                     val inet4RouteAddress = options.inet4RouteAddress
-                    if (inet4RouteAddress.hasNext()) {
-                        while (inet4RouteAddress.hasNext()) {
-                            builder.addRoute(inet4RouteAddress.next().toIpPrefix())
-                        }
+                    if (inet4RouteAddress.isNotEmpty()) {
+                        inet4RouteAddress.forEach { builder.addRoute(it.toIpPrefix()) }
                     } else {
                         builder.addRoute(HiddifyPrefs.BASE_ROUTE, 0)
                     }
@@ -156,10 +134,8 @@ class HiddifyPlatform internal constructor(
 
                 if (hasIpv6) {
                     val inet6RouteAddress = options.inet6RouteAddress
-                    if (inet6RouteAddress.hasNext()) {
-                        while (inet6RouteAddress.hasNext()) {
-                            builder.addRoute(inet6RouteAddress.next().toIpPrefix())
-                        }
+                    if (inet6RouteAddress.isNotEmpty()) {
+                        inet6RouteAddress.forEach { builder.addRoute(it.toIpPrefix()) }
                     } else {
                         builder.addRoute(HiddifyPrefs.ZERO_ROUTE, 0)
                     }
@@ -246,7 +222,7 @@ class HiddifyPlatform internal constructor(
     }
 
     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
-    private fun RoutePrefix.toIpPrefix() = IpPrefix(InetAddress.getByName(address()), prefix())
+    private fun RoutePrefix.toIpPrefix() = IpPrefix(InetAddress.getByName(address), prefix)
 
     @RequiresApi(Build.VERSION_CODES.Q)
     override fun findConnectionOwner(
@@ -264,31 +240,27 @@ class HiddifyPlatform internal constructor(
                 /* remote = */ InetSocketAddress(destinationAddress, destinationPort),
             )
 
-            val owner = ConnectionOwner()
-            owner.userId = uid
-            if (uid != Process.INVALID_UID) {
-                val packages = context.packageManager.getPackagesForUid(uid)?.toList().orEmpty()
-                owner.userName = packages.firstOrNull() ?: ""
-                owner.setAndroidPackageNames(StringArrayIterator(packages))
-            }
-            owner
+            val packages = if (uid == Process.INVALID_UID) emptyList()
+                else context.packageManager.getPackagesForUid(uid)?.toList().orEmpty()
+            ConnectionOwner(uid, packages.firstOrNull().orEmpty(), "", emptyList(), packages)
         } catch (e: Exception) {
-            ConnectionOwner()
+            ConnectionOwner(Process.INVALID_UID, "", "", emptyList(), emptyList())
         }
     }
 
     override fun readWIFIState(): WIFIState = WIFIState("", "")
     override fun clearDNSCache() {}
-    override fun getInterfaces(): NetworkInterfaceIterator? = null
+    override fun getInterfaces(): List<NetworkInterface> = emptyList()
     override fun includeAllNetworks(): Boolean = true
     override fun localDNSTransport(): LocalDNSTransport? = null
 
-    override fun cancelNotification(identifier: String?, typeID: Int) {}
-    override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) {}
-    override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) {}
-    override fun startNeighborMonitor(listener: NeighborUpdateListener?) {}
-    override fun closeNeighborMonitor(listener: NeighborUpdateListener?) {}
-    override fun systemCertificates(): StringIterator? = null
+    override fun cancelNotification(identifier: String, typeID: Int) {}
+    override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListenerRef?) {}
+    override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListenerRef?) {}
+    override fun startNeighborMonitor(listener: NeighborUpdateListenerRef?) {}
+    override fun closeNeighborMonitor(listener: NeighborUpdateListenerRef?) {}
+    override fun systemCertificates(): List<String> = emptyList()
+    override fun underAppStore(): Boolean = false
     override fun underNetworkExtension(): Boolean = false
     override fun usePlatformAutoDetectInterfaceControl(): Boolean =
         probeNetwork != null || !sdk.settings.proxyOnly.value
@@ -300,13 +272,13 @@ class HiddifyPlatform internal constructor(
         }
     }
     override fun checkPlatformShell() {}
-    override fun createAutoRedirect(options: ByteArray?, handler: AutoRedirectHandler?): AutoRedirectSession = throw Exception("AutoRedirect is not supported")
-    override fun createBridge(options: BridgeOptions?): BridgeSession = throw Exception("Bridge is not supported")
+    override fun createAutoRedirect(options: ByteArray, handler: AutoRedirectHandlerRef?): AutoRedirectSession = throw Exception("AutoRedirect is not supported")
+    override fun createBridge(options: BridgeOptions): BridgeSession = throw Exception("Bridge is not supported")
     override fun lookupSFTPServer(): String = throw Exception("SFTP server is not supported")
-    override fun lookupUser(username: String?): PlatformUser = throw Exception("lookupUser is not supported")
-    override fun openShellSession(user: PlatformUser?, command: String?, environ: StringIterator?, term: String?, rows: Int, cols: Int): ShellSession = throw Exception("ShellSession is not supported")
+    override fun lookupUser(username: String): PlatformUser = throw Exception("lookupUser is not supported")
+    override fun openShellSession(user: PlatformUser, command: String, environ: List<String>, term: String, rows: Int, cols: Int): ShellSession = throw Exception("ShellSession is not supported")
     override fun readSystemSSHHostKey(): String = throw Exception("SSH host key is not supported")
-    override fun registerMyInterface(name: String?) {}
+    override fun registerMyInterface(name: String) {}
     override fun tailscaleHostname(): String = "Android"
     override fun usePlatformAutoRedirect(): Boolean = false
     override fun usePlatformBridge(): Boolean = false

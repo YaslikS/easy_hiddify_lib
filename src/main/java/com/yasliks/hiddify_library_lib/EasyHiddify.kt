@@ -7,7 +7,6 @@ import android.content.Intent
 import android.os.Process
 import androidx.annotation.DrawableRes
 import androidx.core.content.ContextCompat
-import com.hiddify.core.libbox.Libbox
 import com.yasliks.easy_hiddify_lib.R
 import com.yasliks.hiddify_library_lib.model.VpnConnectionState
 import com.yasliks.hiddify_library_lib.model.VpnStartRequest
@@ -21,11 +20,10 @@ import com.yasliks.hiddify_library_lib.utils.HiddifyCoreUtils
 import com.yasliks.hiddify_library_lib.utils.HiddifySettingsUtils
 import com.yasliks.hiddify_library_lib.utils.HiddifyLatencyTest
 import com.yasliks.hiddify_library_lib.utils.VpnRequestFiles
-import go.Seq
 import java.io.IOException
 
 class EasyHiddify private constructor(context: Context) {
-    val coreVersion: String get() = Libbox.version()
+    val coreVersion: String get() = CORE_VERSION
 
     private val appContext = context.applicationContext
 
@@ -38,6 +36,8 @@ class EasyHiddify private constructor(context: Context) {
     val settings = HiddifySettingsUtils(appContext)
 
     companion object {
+        /** Upstream release of the bundled Android AAR. */
+        const val CORE_VERSION = "6.2.1"
         @Volatile
         private var INSTANCE: EasyHiddify? = null
 
@@ -50,10 +50,6 @@ class EasyHiddify private constructor(context: Context) {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: run {
                     val ctx = context.applicationContext
-
-                    // Initializing the Go layer
-                    Seq.setContext(ctx)
-                    Libbox.touch()
 
                     val instance = EasyHiddify(ctx)
                     INSTANCE = instance

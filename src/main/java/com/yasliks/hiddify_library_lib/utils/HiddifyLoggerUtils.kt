@@ -6,8 +6,6 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.util.Log
 import androidx.core.content.ContextCompat
-import com.hiddify.core.libbox.LogEntry
-import com.hiddify.core.libbox.LogIterator
 import com.yasliks.hiddify_library_lib.model.LogItem
 import com.yasliks.hiddify_library_lib.prefs.HiddifyPrefs
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -82,17 +80,6 @@ class HiddifyLoggerUtils(private val context: Context) {
             context.sendBroadcast(intent)
         } catch (e: Exception) {
             addLogToState(level, message)
-        }
-    }
-
-    fun append(entry: LogEntry) {
-        append(entry.level, entry.message)
-    }
-
-    fun append(iterator: LogIterator) {
-        while (iterator.hasNext()) {
-            val entry = iterator.next()
-            append(entry.level, entry.message)
         }
     }
 

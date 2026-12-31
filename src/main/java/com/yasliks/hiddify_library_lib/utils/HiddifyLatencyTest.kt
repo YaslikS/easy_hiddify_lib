@@ -8,22 +8,11 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Process
-import com.hiddify.core.libbox.CommandClientHandler
-import com.hiddify.core.libbox.CommandClientOptions
-import com.hiddify.core.libbox.ConnectionEvents
-import com.hiddify.core.libbox.Libbox
-import com.hiddify.core.libbox.LogIterator
-import com.hiddify.core.libbox.OutboundGroupItemIterator
-import com.hiddify.core.libbox.OutboundGroupIterator
-import com.hiddify.core.libbox.OverrideOptions
-import com.hiddify.core.libbox.SetupOptions
-import com.hiddify.core.libbox.StatusMessage
-import com.hiddify.core.libbox.StringIterator
-import com.yasliks.hiddify_library_lib.core.HiddifyCommandHandler
+import android.os.SystemClock
+import com.yasliks.hiddify_library_lib.core.CoreSession
 import com.yasliks.hiddify_library_lib.core.HiddifyPlatform
 import com.yasliks.hiddify_library_lib.prefs.HiddifyPrefs
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.channelFlow
@@ -31,10 +20,18 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.ServerSocket
+import java.net.URI
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import okhttp3.Credentials
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import kotlin.io.path.createTempDirectory
 
 sealed interface LatencyResult {
@@ -48,6 +45,7 @@ class HiddifyLatencyTest internal constructor(
     private val generator: HiddifyConfigUtils,
 ) {
     private val lock = Mutex()
+    private val httpClient = OkHttpClient.Builder().followRedirects(false).build()
 
     suspend fun measure(config: String): LatencyResult {
         var result: LatencyResult = LatencyResult.Failed
@@ -102,9 +100,9 @@ class HiddifyLatencyTest internal constructor(
             try {
                 check(isMainProcess())
                 val probe = if (configs.size == 1) {
-                    singleProbe(config = configs.single(), url = url)
+                    singleProbe(config = configs.single())
                 } else {
-                    batchProbe(configs = configs, url = url)
+                    batchProbe(configs = configs)
                 }
                 configs.indices.filterNot { it in probe.targets.values }.forEach {
                     report(
@@ -114,6 +112,7 @@ class HiddifyLatencyTest internal constructor(
                 }
                 runProbe(
                     probe = probe,
+                    url = url,
                     timeoutMillis = timeoutMillis,
                     onResult = ::report,
                 )
@@ -135,7 +134,7 @@ class HiddifyLatencyTest internal constructor(
         val targets: Map<String, Int>,
     )
 
-    private fun singleProbe(config: String, url: String): Probe {
+    private fun singleProbe(config: String): Probe {
         val generated = JSONObject(generator.generateConfig(configStr = config))
         val outbounds = generated.getJSONArray("outbounds")
         val originalRoute = generated.optJSONObject("route")
@@ -146,17 +145,11 @@ class HiddifyLatencyTest internal constructor(
         var targetSupported = false
         for (index in 0 until outbounds.length()) {
             val outbound = outbounds.getJSONObject(index)
-            require(outbound.optString("tag") != PROBE_TAG)
             val type = outbound.optString("type")
             if (outbound.optString("tag") == target && type in SUPPORTED_TYPES) targetSupported = true
             if (type in SUPPORTED_TYPES || type == "direct") probeOutbounds.put(outbound)
         }
         require(targetSupported)
-        addProbeGroup(
-            outbounds = probeOutbounds,
-            targets = listOf(element = target),
-            url = url,
-        )
         val probeConfig = JSONObject().apply {
             put("log", JSONObject().put("disabled", true))
             generated.optJSONObject("dns")?.let { put("dns", it) }
@@ -172,7 +165,7 @@ class HiddifyLatencyTest internal constructor(
         )
     }
 
-    private fun batchProbe(configs: List<String>, url: String): Probe {
+    private fun batchProbe(configs: List<String>): Probe {
         val outbounds = JSONArray()
         val targets = linkedMapOf<String, Int>()
         var resolver: JSONObject? = null
@@ -193,11 +186,6 @@ class HiddifyLatencyTest internal constructor(
             }
         }
         require(targets.isNotEmpty())
-        addProbeGroup(
-            outbounds = outbounds,
-            targets = targets.keys.toList(),
-            url = url,
-        )
         return Probe(
             config = JSONObject().apply {
                 put("log", JSONObject().put("disabled", true))
@@ -205,27 +193,15 @@ class HiddifyLatencyTest internal constructor(
                 put("dns", JSONObject().put("servers", JSONArray().put(
                     resolver ?: JSONObject().put("type", "local").put("tag", "dns-direct"),
                 )))
-                put("route", JSONObject().put("final", PROBE_TAG).put("default_domain_resolver", "dns-direct"))
+                put("route", JSONObject().put("final", targets.keys.first()).put("default_domain_resolver", "dns-direct"))
             },
             targets = targets,
         )
     }
 
-    private fun addProbeGroup(
-        outbounds: JSONArray,
-        targets: List<String>,
-        url: String,
-    ) {
-        outbounds.put(JSONObject().apply {
-            put("type", "urltest")
-            put("tag", PROBE_TAG)
-            put("outbounds", JSONArray(targets))
-            put("url", url)
-        })
-    }
-
     private suspend fun runProbe(
         probe: Probe,
+        url: String,
         timeoutMillis: Long,
         onResult: suspend (index: Int, result: LatencyResult) -> Unit,
     ) {
@@ -235,49 +211,52 @@ class HiddifyLatencyTest internal constructor(
             prefix = "lt",
         ).toFile()
         try {
-            Libbox.setup(SetupOptions().apply {
-                basePath = dir.absolutePath
-                workingPath = dir.absolutePath
-                tempPath = dir.absolutePath
-                commandServerListenPort = 0
-                fixAndroidStack = true
-            })
-            val server = Libbox.newCommandServer(
-                HiddifyCommandHandler(context = context),
-                HiddifyPlatform(
+            val sockets = mutableListOf<ServerSocket>()
+            val ports = try {
+                probe.targets.mapValues {
+                    ServerSocket().also { socket ->
+                        sockets.add(socket)
+                        socket.bind(InetSocketAddress("127.0.0.1", 0))
+                    }.localPort
+                }
+            } finally {
+                sockets.forEach { it.close() }
+            }
+            val inbounds = JSONArray()
+            val rules = JSONArray()
+            val password = UUID.randomUUID().toString()
+            for ((target, port) in ports) {
+                val inbound = "http-$port"
+                inbounds.put(JSONObject().put("type", "http").put("tag", inbound)
+                    .put("listen", "127.0.0.1").put("listen_port", port)
+                    .put("users", JSONArray().put(JSONObject().put("username", PROBE_USER).put("password", password))))
+                rules.put(JSONObject().put("inbound", JSONArray().put(inbound))
+                    .put("action", "route").put("outbound", target))
+            }
+            probe.config.put("inbounds", inbounds)
+            probe.config.getJSONObject("route").put("rules", rules)
+            CoreSession.open(
+                directory = dir,
+                temporaryDirectory = dir,
+                platform = HiddifyPlatform(
                     context = context,
                     probeNetwork = network,
                 ),
-            )
-            try {
-                server.start()
-                server.startOrReloadService(
-                    probe.config.toString(),
-                    OverrideOptions(),
-                )
-                val results = probe.targets.mapValues { CompletableDeferred<LatencyResult>() }
-                val client = Libbox.newCommandClient(
-                    ProbeHandler(results = results),
-                    CommandClientOptions().apply { addCommand(Libbox.CommandGroup) },
-                )
-                try {
-                    client.connect()
-                    client.urlTest(PROBE_TAG)
-                    coroutineScope {
-                        for ((tag, result) in results) launch {
-                            onResult(
-                                probe.targets.getValue(tag),
-                                 withTimeoutOrNull(timeMillis = timeoutMillis) { result.await() }
-                                    ?: LatencyResult.NoResponse,
-                            )
-                        }
+            ).use { core ->
+                core.start(config = probe.config.toString())
+                coroutineScope {
+                    for ((tag, port) in ports) launch {
+                        onResult(
+                            probe.targets.getValue(tag),
+                            measureHttps(
+                                url = url,
+                                port = port,
+                                password = password,
+                                timeoutMillis = timeoutMillis,
+                            ),
+                        )
                     }
-                } finally {
-                    runCatching { client.disconnect() }
                 }
-            } finally {
-                runCatching { server.closeService() }
-                server.close()
             }
         } finally {
             dir.deleteRecursively()
@@ -302,43 +281,41 @@ class HiddifyLatencyTest internal constructor(
                 ?.any { it.pid == Process.myPid() && it.processName == context.applicationInfo.processName } == true
         }
 
-    private class ProbeHandler(
-        private val results: Map<String, CompletableDeferred<LatencyResult>>,
-    ) : CommandClientHandler {
-        override fun writeGroups(groups: OutboundGroupIterator) {
-            while (groups.hasNext()) {
-                val group = groups.next()
-                if (group.tag != PROBE_TAG) continue
-                val items = group.items ?: continue
-                while (items.hasNext()) {
-                    val item = items.next()
-                    if (item.urlTestTime > 0) {
-                        results[item.tag]?.complete(LatencyResult.Reachable(milliseconds = item.urlTestDelay))
-                    }
+    private fun measureHttps(
+        url: String,
+        port: Int,
+        password: String,
+        timeoutMillis: Long,
+    ): LatencyResult {
+        val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port))
+        val client = httpClient.newBuilder()
+            .proxy(proxy)
+            .proxyAuthenticator { _, response ->
+                if (response.request.header("Proxy-Authorization") != null) null
+                else response.request.newBuilder()
+                    .header("Proxy-Authorization", Credentials.basic(username = PROBE_USER, password = password))
+                    .build()
+            }
+            .callTimeout(timeoutMillis, TimeUnit.MILLISECONDS)
+            .build()
+        val started = SystemClock.elapsedRealtime()
+        return try {
+            client.newCall(Request.Builder().url(url).build()).execute().use { response ->
+                val elapsed = SystemClock.elapsedRealtime() - started
+                if (response.code in 200..399 && elapsed <= timeoutMillis) {
+                    LatencyResult.Reachable(milliseconds = elapsed.toInt().coerceAtLeast(minimumValue = 1))
+                } else {
+                    LatencyResult.NoResponse
                 }
             }
+        } catch (_: java.io.IOException) {
+            LatencyResult.NoResponse
         }
-
-        override fun disconnected(message: String?) {
-            results.values.forEach { it.complete(LatencyResult.Failed) }
-        }
-        override fun connected() {}
-        override fun clearLogs() {}
-        override fun initializeClashMode(
-            modeList: StringIterator?,
-            currentMode: String?,
-        ) {}
-        override fun setDefaultLogLevel(level: Int) {}
-        override fun updateClashMode(newMode: String?) {}
-        override fun writeConnectionEvents(events: ConnectionEvents?) {}
-        override fun writeLogs(logs: LogIterator?) {}
-        override fun writeOutbounds(outbounds: OutboundGroupItemIterator?) {}
-        override fun writeStatus(status: StatusMessage?) {}
     }
 
     companion object {
         const val MAX_BATCH_SIZE = 10
-        private const val PROBE_TAG = "easy-latency-test"
+        private const val PROBE_USER = "probe"
         private const val PROBE_TIMEOUT_MS = 3_000L
         private val SUPPORTED_TYPES = setOf(
             HiddifyPrefs.VLESS_START_CONFIG,

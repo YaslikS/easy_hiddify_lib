@@ -12,39 +12,44 @@ import android.os.Binder
 import android.os.IBinder
 import android.os.Process
 import androidx.core.content.ContextCompat
-import com.hiddify.core.libbox.CommandClient
-import com.hiddify.core.libbox.CommandClientOptions
-import com.hiddify.core.libbox.CommandServer
-import com.hiddify.core.libbox.Libbox
-import com.hiddify.core.libbox.OverrideOptions
-import com.hiddify.core.libbox.SetupOptions
+import com.hiddify.core.CoreStoppedListener
+import com.hiddify.core.clearCoreStoppedListener
+import com.hiddify.core.setCoreStoppedListener
 import com.yasliks.hiddify_library_lib.EasyHiddify
-import com.yasliks.hiddify_library_lib.core.HiddifyClientHandler
-import com.yasliks.hiddify_library_lib.core.HiddifyCommandHandler
+import com.yasliks.hiddify_library_lib.core.CoreMessage
+import com.yasliks.hiddify_library_lib.core.CoreSession
 import com.yasliks.hiddify_library_lib.core.HiddifyPlatform
 import com.yasliks.hiddify_library_lib.model.VpnConnectionState
 import com.yasliks.hiddify_library_lib.model.PreparedVpnRequest
+import com.yasliks.hiddify_library_lib.model.OutboundGroup
+import com.yasliks.hiddify_library_lib.model.OutboundGroupItem
 import com.yasliks.hiddify_library_lib.model.VpnStartRequest
 import com.yasliks.hiddify_library_lib.prefs.HiddifyPrefs
 import com.yasliks.hiddify_library_lib.utils.VpnRequestFiles
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import androidx.core.content.edit
+import java.io.File
 
 @SuppressLint("VpnServicePolicy")
 class HiddifyVpnService : VpnService() {
 
     private val serviceScope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
-    private var commandServer: CommandServer? = null
-    private var commandClient: CommandClient? = null
+    private var coreSession: CoreSession? = null
+    private var trafficJob: Job? = null
+    private var logJob: Job? = null
+    private var groupsJob: Job? = null
     private var platform: HiddifyPlatform? = null
     private val coreLock = Mutex()
     private val monitorBinder = Binder()
@@ -116,7 +121,7 @@ class HiddifyVpnService : VpnService() {
                                 config = request.config,
                                 alternatives = request.alternativeConfigs,
                                 balancerStrategy = request.balancerStrategy,
-                            )?.also { Libbox.checkConfig(it) }
+                            )
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (_: Exception) {
@@ -145,11 +150,13 @@ class HiddifyVpnService : VpnService() {
                             },
                             coreConfig = config,
                             proxyOnly = proxyOnly,
+                            fallbackConfig = subscriptionConfig?.let { sdk.generator.generateConfig(configStr = request.config) },
+                            fallbackServerName = request.serverName.takeIf { subscriptionConfig != null },
                         )
                     }
                     replacementStarted = true
-                    withContext(context = Dispatchers.IO) { startTunnel(prepared = prepared) }
-                    val request = prepared.request
+                    val started = withContext(context = Dispatchers.IO) { startWithFallback(prepared = prepared) }
+                    val request = started.request
                     currentServerId = request.serverId
                     currentServerName = request.serverName
                     isServiceRunning = true
@@ -162,7 +169,7 @@ class HiddifyVpnService : VpnService() {
                             disconnectText = request.disconnectText,
                         ),
                     )
-                    activeRequest = prepared
+                    activeRequest = started
                     withContext(context = Dispatchers.IO) {
                         runCatching { sdk.state.recordSuccessfulServer(serverId = request.serverId) }
                             .onFailure { sdk.logger.append(3, "[SERVICE] Failed to save VPN connection history.") }
@@ -206,14 +213,33 @@ class HiddifyVpnService : VpnService() {
 
     private fun startTunnel(prepared: PreparedVpnRequest) {
         val request = prepared.request
-        val core = commandServer ?: createCommandServer()
-        val vpnPlatform = checkNotNull(platform)
+        closeCore()
+        val vpnPlatform = HiddifyPlatform(service = this)
+        platform = vpnPlatform
         val previousGeneration = vpnPlatform.tunnelGeneration
         vpnPlatform.updateApps(
             mode = request.appRoutingMode,
             apps = request.apps,
         )
-        core.startOrReloadService(prepared.coreConfig, OverrideOptions())
+        val core = CoreSession.open(
+            directory = File(sdk.coreUtils.getWorkingDir()),
+            temporaryDirectory = File(sdk.coreUtils.getTempDir()),
+            platform = vpnPlatform,
+        )
+        coreSession = core
+        core.start(config = prepared.coreConfig)
+        setCoreStoppedListener(object : CoreStoppedListener {
+            override fun onCoreStopped(code: Int, message: String) {
+                serviceScope.launch {
+                    coreLock.withLock {
+                        if (coreSession === core) {
+                            sdk.logger.append(4, "[SERVICE] The core stopped unexpectedly (code $code).")
+                            stopVpnInternal(startId = latestStartId, terminalState = VpnConnectionState.FAILED)
+                        }
+                    }
+                }
+            }
+        })
         if (prepared.proxyOnly) {
             vpnPlatform.closeTunnel()
         } else {
@@ -221,12 +247,31 @@ class HiddifyVpnService : VpnService() {
                 "The core did not establish a TUN interface."
             }
         }
-        if (commandClient == null) setupCommandClient()
+        observeCore(core = core)
         saveVpnState(
             isRunning = true,
             serverId = request.serverId,
             serverName = request.serverName,
         )
+    }
+
+    private fun startWithFallback(prepared: PreparedVpnRequest): PreparedVpnRequest {
+        try {
+            startTunnel(prepared = prepared)
+            return prepared
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            val config = prepared.fallbackConfig ?: throw failure
+            sdk.logger.append(3, "[SERVICE] Auto-selection config rejected; using the selected server.")
+            val fallback = PreparedVpnRequest(
+                request = prepared.request.copy(serverName = prepared.fallbackServerName ?: prepared.request.serverName),
+                coreConfig = config,
+                proxyOnly = prepared.proxyOnly,
+            )
+            startTunnel(prepared = fallback)
+            return fallback
+        }
     }
 
     private suspend fun restoreTunnel(
@@ -245,44 +290,69 @@ class HiddifyVpnService : VpnService() {
         }
     }
 
-    private fun createCommandServer(): CommandServer {
-        Libbox.setup(SetupOptions().apply {
-            basePath = sdk.coreUtils.getWorkingDir()
-            workingPath = sdk.coreUtils.getWorkingDir()
-            tempPath = sdk.coreUtils.getTempDir()
-            commandServerListenPort = HiddifyPrefs.COMMAND_SERVER_LISTEN_PORT
-            commandServerSecret = sdk.coreUtils.generateSecret()
-            fixAndroidStack = true
-        })
-        val vpnPlatform = HiddifyPlatform(service = this)
-        platform = vpnPlatform
-        return Libbox.newCommandServer(
-            HiddifyCommandHandler(context = this),
-            vpnPlatform,
-        ).also {
-            commandServer = it
-            it.start()
-        }
-    }
-
-    private fun setupCommandClient() {
-        try {
-            commandClient?.disconnect()
-            commandClient = null
-
-            sdk.logger.append(2, "[SERVICE] Connecting CommandClient...")
-            val options = CommandClientOptions().apply {
-                statusInterval = HiddifyPrefs.STATUS_INTERVAL
-                addCommand(Libbox.CommandStatus)
+    private fun observeCore(core: CoreSession) {
+        trafficJob = serviceScope.launch(context = Dispatchers.IO) {
+            while (isActive) {
+                delay(timeMillis = 1_000)
+                val traffic = runCatching { core.traffic() }.getOrNull() ?: continue
+                withContext(context = Dispatchers.Main.immediate) {
+                    if (coreSession !== core || !isServiceRunning) return@withContext
+                    sdk.state.updateStatus(message = traffic)
+                    sdk.notifications.updateNotificationTraffic(
+                        downlinkSpeed = traffic.downlinkSpeed,
+                        uplinkSpeed = traffic.uplinkSpeed,
+                        downlinkTotal = traffic.downlinkTotal,
+                        uplinkTotal = traffic.uplinkTotal,
+                    )
+                    sendBroadcast(Intent(HiddifyPrefs.ACTION_VPN_TRAFFIC).apply {
+                        putExtra(HiddifyPrefs.EXTRA_UPLINK_SPEED, traffic.uplinkSpeed)
+                        putExtra(HiddifyPrefs.EXTRA_DOWNLINK_SPEED, traffic.downlinkSpeed)
+                        putExtra(HiddifyPrefs.EXTRA_UPLINK_TOTAL, traffic.uplinkTotal)
+                        putExtra(HiddifyPrefs.EXTRA_DOWNLINK_TOTAL, traffic.downlinkTotal)
+                        setPackage(packageName)
+                    })
+                }
             }
-            commandClient = Libbox.newCommandClient(
-                /* handler = */ HiddifyClientHandler(this),
-                /* options = */ options,
-            )
-            commandClient?.connect()
-            sdk.logger.append(2, "[SERVICE] CommandClient connected")
-        } catch (e: Exception) {
-            sdk.logger.append(4, "[SERVICE ERROR] CommandClient failed: ${e.message}")
+        }
+        logJob = serviceScope.launch(context = Dispatchers.IO) {
+            try {
+                val messages = core.logs()
+                while (isActive && messages.hasNext()) {
+                    val message = CoreMessage(messages.next())
+                    sdk.logger.append(level = message.number(1).toInt(), message = message.text(3))
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (isActive) sdk.logger.append(level = 3, message = "[SERVICE] Core log stream closed.")
+            }
+        }
+        groupsJob = serviceScope.launch(context = Dispatchers.IO) {
+            try {
+                val updates = core.groups()
+                while (isActive && updates.hasNext()) {
+                    val groups = CoreMessage(updates.next()).children(1).map { group ->
+                        OutboundGroup(
+                            tag = group.text(1),
+                            type = group.text(2),
+                            selected = group.text(3),
+                            selectable = group.number(4) != 0L,
+                            items = group.children(6).map { item ->
+                                OutboundGroupItem(
+                                    tag = item.text(1),
+                                    type = item.text(2),
+                                    urlTestDelay = item.number(4).toInt(),
+                                )
+                            },
+                        )
+                    }
+                    if (isActive) sdk.state.updateGroups(groups = groups)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (isActive) sdk.logger.append(level = 3, message = "[SERVICE] Core outbound stream closed.")
+            }
         }
     }
 
@@ -329,21 +399,20 @@ class HiddifyVpnService : VpnService() {
     }
 
     private fun closeCore() {
-        val client = commandClient
-        val server = commandServer
+        val core = coreSession
         val oldPlatform = platform
-        commandClient = null
-        commandServer = null
+        coreSession = null
         platform = null
-
-        runCatching { client?.disconnect() }.onFailure {
-            sdk.logger.append(3, "[SERVICE] Failed to disconnect the core client.")
-        }
-        runCatching { server?.closeService() }.onFailure {
-            sdk.logger.append(3, "[SERVICE] Failed to close the core service.")
-        }
-        runCatching { server?.close() }.onFailure {
-            sdk.logger.append(3, "[SERVICE] Failed to close the command server.")
+        trafficJob?.cancel()
+        logJob?.cancel()
+        groupsJob?.cancel()
+        trafficJob = null
+        logJob = null
+        groupsJob = null
+        sdk.state.updateGroups(groups = emptyList())
+        if (core != null) clearCoreStoppedListener()
+        runCatching { core?.close() }.onFailure {
+            sdk.logger.append(3, "[SERVICE] Failed to close the core.")
         }
         oldPlatform?.closeTunnel()
         runCatching {

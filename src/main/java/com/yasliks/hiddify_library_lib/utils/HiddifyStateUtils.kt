@@ -15,9 +15,8 @@ import android.os.Looper
 import android.util.AtomicFile
 import androidx.annotation.RequiresPermission
 import androidx.core.content.ContextCompat
-import com.hiddify.core.libbox.Notification
-import com.hiddify.core.libbox.OutboundGroup
-import com.hiddify.core.libbox.StatusMessage
+import com.hiddify.core.Notification
+import com.yasliks.hiddify_library_lib.model.OutboundGroup
 import com.yasliks.hiddify_library_lib.model.TrafficStats
 import com.yasliks.hiddify_library_lib.model.VpnConnectionState
 import com.yasliks.hiddify_library_lib.prefs.HiddifyPrefs
@@ -46,7 +45,7 @@ class HiddifyStateUtils(private val context: Context) {
     private val _activeServerName = MutableStateFlow(checkInitialServerName())
     val activeServerName = _activeServerName.asStateFlow()
 
-    private val _status = MutableStateFlow<StatusMessage?>(null)
+    private val _status = MutableStateFlow<TrafficStats?>(null)
     val status = _status.asStateFlow()
 
     private val _trafficStats = MutableStateFlow(TrafficStats())
@@ -57,6 +56,7 @@ class HiddifyStateUtils(private val context: Context) {
 
     private val _groups = MutableStateFlow<List<OutboundGroup>>(emptyList())
     val groups = _groups.asStateFlow()
+
 
     private val history = AtomicFile(File(context.noBackupFilesDir, "hiddify-last-successful-server"))
     private val handler = Handler(Looper.getMainLooper())
@@ -252,12 +252,12 @@ class HiddifyStateUtils(private val context: Context) {
         }
     }
 
-    internal fun updateStatus(message: StatusMessage?) {
+    internal fun updateStatus(message: TrafficStats?) {
         _status.value = message
     }
 
-    internal fun updateGroups(list: List<OutboundGroup>) {
-        _groups.value = list
+    internal fun updateGroups(groups: List<OutboundGroup>) {
+        _groups.value = groups
     }
 
     private fun resetLocal() {

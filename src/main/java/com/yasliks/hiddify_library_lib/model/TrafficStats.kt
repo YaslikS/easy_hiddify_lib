@@ -1,6 +1,6 @@
 package com.yasliks.hiddify_library_lib.model
 
-import com.hiddify.core.libbox.Libbox
+import com.hiddify.core.formatBytes
 import java.util.Locale
 import kotlin.math.round
 
@@ -10,10 +10,10 @@ data class TrafficStats(
     val uplinkTotal: Long = 0L,     // byte
     val downlinkTotal: Long = 0L,   // byte
 ) {
-    fun getUplinkSpeed(): String = "${Libbox.formatBytes(uplinkSpeed)}/s"
-    fun getDownlinkSpeed(): String = "${Libbox.formatBytes(downlinkSpeed)}/s"
-    fun getUplinkTotal(): String = Libbox.formatBytes(uplinkTotal)
-    fun getDownlinkTotal(): String = Libbox.formatBytes(downlinkTotal)
+    fun getUplinkSpeed(): String = "${formatBytes(length = uplinkSpeed)}/s"
+    fun getDownlinkSpeed(): String = "${formatBytes(length = downlinkSpeed)}/s"
+    fun getUplinkTotal(): String = formatBytes(length = uplinkTotal)
+    fun getDownlinkTotal(): String = formatBytes(length = downlinkTotal)
 
     fun getDownlinkTotalMegaBytes(): String {
         val megaBytes = getTotalMegaBytesValue()
